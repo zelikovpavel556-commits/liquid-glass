@@ -8,3 +8,4 @@ demo/build/
 demo/*.apk
 demo/*.jks
 promo/
+*.idsig
