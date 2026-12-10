@@ -27,8 +27,24 @@ backdrop.pad(dp(12)).fallback(0xFF202124).refresh();
 | `GlassBackdrop.java` | снимок того, что за панелью, через `PixelCopy` — переносимая замена «браузерной» обвязки |
 | `GlassPresets.java` | вылизанные на живом браузере значения: `bar()`, `panel()`, `sheet()` |
 
+## Как посмотреть
+
 `demo/GlassDemoActivity.java` — короткий рабочий пример: панель поверх
-`SurfaceView`, снимок на каждый кадр прокрутки.
+`SurfaceView`, снимок на каждый кадр. Пощупать можно двумя путями.
+
+**Собрать демо-APK здесь же, на телефоне** (тот же конвейер aapt2 → javac → d8 →
+apksigner, что у Ауры, без Gradle):
+
+```sh
+sh demo/build.sh
+```
+
+На выходе `demo/LiquidGlassDemo.apk` и копия в `Download/LiquidGlassDemo.apk` —
+ставится как обычное приложение, на экране панель стекла над движущейся
+страницей.
+
+**Или в свой проект:** скопируйте `src/com/zerkinl/glass/` в `app/src`, откройте
+`demo/GlassDemoActivity.java` и повторите четыре шага из `onCreate`.
 
 ## Как это работает
 

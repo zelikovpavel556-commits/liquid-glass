@@ -4,3 +4,6 @@ build/
 .gradle/
 local.properties
 .idea/
+demo/build/
+demo/*.apk
+demo/*.jks
