@@ -1,0 +1,1069 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#08090b">
+<title>Жидкое стекло — движок</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #08090b; overflow: hidden;
+    -webkit-user-select: none; user-select: none; touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { position: absolute; top: 0; display: block; }
+  #err {
+    position: absolute; inset: 0; display: none; z-index: 9;
+    align-items: center; justify-content: center; padding: 28px;
+    color: #e9ecf1; font: 14px/1.5 system-ui, sans-serif; text-align: center;
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="err"></div>
+<script>
+/* Жидкое стекло — промо-ролик на странице.
+ *
+ * Тот же шейдер, что в GlassShaders.java, портирован в WebGL 1: копия в
+ * половину, гаусс в два прохода, затем само стекло — мороз, преломление по
+ * нормали, хроматика, тень. Страница рисуется в Canvas 2D и отдаётся в текстуру,
+ * как PixelCopy на телефоне.
+ *
+ * Управление: пробел — пауза, R — сначала, C — спрятать служебное.
+ */
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ шейдеры
+  var PAIRS = 8, TAP = 2;
+
+  var VS = [
+    'attribute vec2 aPos;',
+    'attribute vec2 aUV;',
+    'varying vec2 vUV;',
+    'void main(){ vUV = aUV; gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0); }'
+  ].join('\n');
+
+  var COPY_FS = [
+    'precision highp float;',
+    'varying vec2 vUV;',
+    'uniform sampler2D uSrc;',
+    'void main(){ gl_FragColor = vec4(texture2D(uSrc, vUV).rgb, 1.0); }'
+  ].join('\n');
+
+  function blurFS() {
+    var s = [
+      'precision highp float;',
+      'varying vec2 vUV;',
+      'uniform sampler2D uSrc;',
+      'uniform vec2 uStep;',
+      'uniform float uWc;',
+      'uniform float uFlip;'
+    ];
+    for (var i = 0; i < PAIRS; i++) s.push('uniform float uW' + i + ';');
+    s.push('void main(){');
+    s.push('  vec2 uv = vec2(vUV.x, mix(vUV.y, 1.0 - vUV.y, uFlip));');
+    s.push('  vec3 c = texture2D(uSrc, uv).rgb * uWc;');
+    for (var k = 1; k <= PAIRS; k++) {
+      s.push('  c += (texture2D(uSrc, uv + uStep * ' + k + '.0).rgb');
+      s.push('      + texture2D(uSrc, uv - uStep * ' + k + '.0).rgb) * uW' + (k - 1) + ';');
+    }
+    s.push('  gl_FragColor = vec4(c, 1.0);');
+    s.push('}');
+    return s.join('\n');
+  }
+
+  /* Порт GlassShaders.GLASS. Единственное отличие от Java — uOrigin: там у
+   * каждой панели своя поверхность, а здесь одна, и вид области надо вычесть
+   * из gl_FragCoord (он оконный, а не вьюпортный). */
+  var GLASS_FS = [
+    'precision highp float;',
+    'uniform vec2  uPanel;',
+    'uniform vec2  uOrigin;',
+    'uniform vec4  uShape;',
+    'uniform float uRadius, uLip, uBevel, uRefract, uLens, uChroma;',
+    'uniform float uTintA, uSat, uGrad, uRim, uClarity, uShadow;',
+    'uniform vec3  uTint;',
+    'uniform vec2  uLight, uTexScale, uTexOff;',
+    'uniform sampler2D uBlur, uSharp;',
+    '',
+    'float sdRound(vec2 p, vec4 r, float rad){',
+    '  vec2 c = r.xy + r.zw * 0.5;',
+    '  vec2 b = r.zw * 0.5;',
+    '  vec2 q = abs(p - c) - (b - rad);',
+    '  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;',
+    '}',
+    '',
+    'void main(){',
+    '  vec2 p = vec2(gl_FragCoord.x - uOrigin.x,',
+    '                uPanel.y - (gl_FragCoord.y - uOrigin.y));',
+    '  float d = sdRound(p, uShape, uRadius);',
+    '',
+    '  vec2 grad = vec2(',
+    '      d - sdRound(p + vec2(1.0, 0.0), uShape, uRadius),',
+    '      d - sdRound(p + vec2(0.0, 1.0), uShape, uRadius));',
+    '  vec2 n = normalize(grad + vec2(1e-5, 1e-5));',
+    '',
+    '  float t = clamp(-d / uLip, 0.0, 1.0);',
+    '  float band = pow(1.0 - t, 2.6);',
+    '  float tb = clamp(-d / uBevel, 0.0, 1.0);',
+    '  float u = 1.0 - tb;',
+    '  float k = clamp(u / max(sqrt(max(1.0 - u * u, 0.0)), 0.25), 0.0, 1.2) / 1.2;',
+    '',
+    '  vec2 ctr = uShape.xy + uShape.zw * 0.5;',
+    '  vec2 q = ctr + (p - ctr) / (1.0 + uLens);',
+    '  vec2 uv = q * uTexScale + uTexOff;',
+    '  vec2 disp = n * uRefract * k * uTexScale;',
+    '',
+    '  vec3 frosted = texture2D(uBlur, uv + disp).rgb;',
+    '  vec3 clear   = texture2D(uSharp, uv + disp).rgb;',
+    '  vec3 col = mix(frosted, clear, max(uClarity, band));',
+    '',
+    '  if (uChroma > 0.0) {',
+    '    float cr = texture2D(uSharp, uv + disp * (1.0 + uChroma)).r;',
+    '    float cb = texture2D(uSharp, uv + disp * (1.0 - uChroma)).b;',
+    '    float cw = max(uClarity, band) * 0.6;',
+    '    col.r = mix(col.r, cr, cw);',
+    '    col.b = mix(col.b, cb, cw);',
+    '  }',
+    '',
+    '  float grey = dot(col, vec3(0.299, 0.587, 0.114));',
+    '  col = mix(vec3(grey), col, mix(uSat, 1.0, band));',
+    '  col = col * (1.0 - uTintA) + uTint * uTintA;',
+    '  col += uGrad * (1.0 - clamp((p.y - uShape.y) / uShape.z, 0.0, 1.0));',
+    '',
+    '  float inner = pow(clamp(1.0 + d / 7.0, 0.0, 1.0), 2.0);',
+    '  col += inner * clamp(-n.y, 0.0, 1.0) * 0.15;',
+    '  col -= inner * clamp(n.y, 0.0, 1.0) * 0.11;',
+    '',
+    '  vec2 L = uLight;',
+    '  float l2 = dot(L, L);',
+    '  L = l2 > 1e-4 ? L * inversesqrt(l2) : vec2(0.0, -1.0);',
+    '  float sp = max(dot(n, L), 0.0);',
+    '  float edge = clamp(1.0 + d / 2.5, 0.0, 1.0);',
+    '  float spec = clamp(edge * (0.10 + uRim * pow(sp, 3.0)), 0.0, 0.34);',
+    '  col = mix(col, vec3(1.0), spec);',
+    '',
+    '  float inside = smoothstep(0.7, -0.7, d);',
+    '  float sd = sdRound(p + vec2(0.0, 6.0), uShape, uRadius);',
+    '  float shadow = exp(-max(sd, 0.0) / 16.0) * uShadow;',
+    '',
+    '  float a = clamp(inside + shadow * (1.0 - inside), 0.0, 1.0);',
+    '  gl_FragColor = vec4(clamp(col, 0.0, 1.0) * inside, a);',
+    '}'
+  ].join('\n');
+
+  // ------------------------------------------------------------------ холсты
+  var SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif';
+  var MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
+
+  var stage = document.getElementById('stage');
+  var errBox = document.getElementById('err');
+
+  function fail(msg) {
+    errBox.textContent = msg;
+    errBox.style.display = 'flex';
+  }
+
+  var pageCan = document.createElement('canvas');
+  var glCan = document.createElement('canvas');
+  var uiCan = document.createElement('canvas');
+  pageCan.style.zIndex = 1;
+  glCan.style.zIndex = 2;
+  uiCan.style.zIndex = 3;
+  stage.appendChild(pageCan);
+  stage.appendChild(glCan);
+  stage.appendChild(uiCan);
+
+  var pctx = pageCan.getContext('2d');
+  var uctx = uiCan.getContext('2d');
+
+  var gl = glCan.getContext('webgl', {
+    alpha: true, antialias: false, depth: false, stencil: false,
+    premultipliedAlpha: true, preserveDrawingBuffer: true
+  });
+  if (!gl) {
+    gl = glCan.getContext('experimental-webgl');
+  }
+  if (!gl) {
+    fail('Браузер не дал WebGL. Откройте страницу в Chrome или Safari.');
+    return;
+  }
+
+  function compile(type, src) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(sh) + '\n' + src);
+    }
+    return sh;
+  }
+
+  function makeProgram(fsSrc) {
+    var p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p));
+    }
+    return { p: p, u: {}, a: {} };
+  }
+
+  function U(pr, name) {
+    if (pr.u[name] === undefined) pr.u[name] = gl.getUniformLocation(pr.p, name);
+    return pr.u[name];
+  }
+
+  function bindQuad(pr) {
+    if (pr.a.aPos === undefined) {
+      pr.a.aPos = gl.getAttribLocation(pr.p, 'aPos');
+      pr.a.aUV = gl.getAttribLocation(pr.p, 'aUV');
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    gl.enableVertexAttribArray(pr.a.aPos);
+    gl.vertexAttribPointer(pr.a.aPos, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(pr.a.aUV);
+    gl.vertexAttribPointer(pr.a.aUV, 2, gl.FLOAT, false, 16, 8);
+  }
+
+  var copyProg, blurProg, glassProg;
+
+  try {
+    copyProg = makeProgram(COPY_FS);
+    blurProg = makeProgram(blurFS());
+    glassProg = makeProgram(GLASS_FS);
+  } catch (e) {
+    fail('Шейдер не собрался: ' + e.message);
+    return;
+  }
+
+  // два треугольника: позиция и uv, uv.y = 0 сверху картинки
+  var quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+    0, 1, 0, 0, 1, 1, 1, 0,
+    0, 0, 0, 1, 1, 0, 1, 1
+  ]), gl.STATIC_DRAW);
+
+  // ------------------------------------------------------------------ размеры
+  var W = 2, H = 2, S = 1, UW = 390, UH = 844;
+  var dpr = 1;
+  var capCan = document.createElement('canvas');
+  var capCtx = capCan.getContext('2d');
+  var texSharp = null, texLow = null, texA = null, texB = null;
+  var fboLow = null, fboA = null, fboB = null;
+  var lowW = 2, lowH = 2;
+
+  function texParams() {
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
+  function makeTex(w, h) {
+    var t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    texParams();
+    return t;
+  }
+
+  function makeFbo(tex) {
+    var f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return f;
+  }
+
+  function resize() {
+    var cssW = window.innerWidth || 390;
+    var cssH = window.innerHeight || 844;
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    var strip = Math.min(cssW, cssH * 9 / 16);
+    var left = Math.round((cssW - strip) / 2);
+
+    W = Math.max(2, Math.round(strip * dpr));
+    H = Math.max(2, Math.round(cssH * dpr));
+    S = W / 390;
+    UW = W / S;
+    UH = H / S;
+
+    [pageCan, glCan, uiCan].forEach(function (c) {
+      c.style.left = left + 'px';
+      c.style.width = strip + 'px';
+      c.style.height = cssH + 'px';
+      c.width = W;
+      c.height = H;
+    });
+
+    capCan.width = Math.max(2, Math.round(W / 2));
+    capCan.height = Math.max(2, Math.round(H / 2));
+    lowW = Math.max(2, Math.round(W / 4));
+    lowH = Math.max(2, Math.round(H / 4));
+
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0, 0, 0, 0);
+
+    texSharp = makeTex(2, 2);
+    texLow = makeTex(lowW, lowH);
+    texA = makeTex(lowW, lowH);
+    texB = makeTex(lowW, lowH);
+    fboLow = makeFbo(texLow);
+    fboA = makeFbo(texA);
+    fboB = makeFbo(texB);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    buildDoc();
+    buildScenes();
+    pageSig = null;
+    lastBlur = -1;
+  }
+
+  // снимок страницы: половина разрешения, как PixelCopy на телефоне
+  function uploadPage() {
+    capCtx.setTransform(1, 0, 0, 1, 0, 0);
+    capCtx.clearRect(0, 0, capCan.width, capCan.height);
+    capCtx.drawImage(pageCan, 0, 0, capCan.width, capCan.height);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texSharp);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, capCan);
+    texParams();
+  }
+
+  var lastBlur = -1;
+
+  function blurPage(blurUnits) {
+    var sigma = Math.max(1, blurUnits * S * 0.25);
+    var s2 = 2 * sigma * sigma;
+    var tot = 1, w = [], i;
+    for (i = 1; i <= PAIRS; i++) {
+      var v = Math.exp(-(TAP * i * TAP * i) / s2);
+      w.push(v);
+      tot += 2 * v;
+    }
+
+    gl.disable(gl.BLEND);
+
+    gl.useProgram(copyProg.p);
+    bindQuad(copyProg);
+    gl.viewport(0, 0, lowW, lowH);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboLow);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texSharp);
+    gl.uniform1i(U(copyProg, 'uSrc'), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.useProgram(blurProg.p);
+    bindQuad(blurProg);
+    gl.uniform1i(U(blurProg, 'uSrc'), 0);
+    gl.uniform1f(U(blurProg, 'uWc'), 1 / tot);
+    for (i = 0; i < PAIRS; i++) gl.uniform1f(U(blurProg, 'uW' + i), w[i] / tot);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
+    gl.bindTexture(gl.TEXTURE_2D, texLow);
+    gl.uniform1f(U(blurProg, 'uFlip'), 0);
+    gl.uniform2f(U(blurProg, 'uStep'), TAP / lowW, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB);
+    gl.bindTexture(gl.TEXTURE_2D, texA);
+    gl.uniform1f(U(blurProg, 'uFlip'), 1);
+    gl.uniform2f(U(blurProg, 'uStep'), 0, TAP / lowH);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    lastBlur = blurUnits;
+  }
+
+  // ------------------------------------------------------------------ панель
+  function drawPanel(rect, look) {
+    var X = rect.x * S, Y = rect.y * S;
+    var PW = rect.w * S, PH = rect.h * S;
+    if (PW < 3 || PH < 3) return;
+    if (X > W || X + PW < 0 || Y > H || Y + PH < 0) return;
+
+    var x0 = Math.max(0, X), y0 = Math.max(0, H - (Y + PH));
+    var x1 = Math.min(W, X + PW), y1 = Math.min(H, H - Y);
+    if (x1 - x0 < 1 || y1 - y0 < 1) return;
+    gl.viewport(x0, y0, x1 - x0, y1 - y0);
+
+    var inset = Math.min(look.inset * S, Math.min(PW, PH) * 0.45);
+    var pw = PW - 2 * inset, ph = PH - 2 * inset;
+    var rad = Math.min(look.radius * S, Math.min(pw, ph) * 0.5);
+
+    gl.useProgram(glassProg.p);
+    bindQuad(glassProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texB);
+    gl.uniform1i(U(glassProg, 'uBlur'), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texSharp);
+    gl.uniform1i(U(glassProg, 'uSharp'), 1);
+
+    gl.uniform2f(U(glassProg, 'uPanel'), PW, PH);
+    gl.uniform2f(U(glassProg, 'uOrigin'), X, H - (Y + PH));
+    gl.uniform4f(U(glassProg, 'uShape'), inset, inset, pw, ph);
+    gl.uniform1f(U(glassProg, 'uRadius'), rad);
+    gl.uniform1f(U(glassProg, 'uLip'), Math.max(1, look.lip * S));
+    gl.uniform1f(U(glassProg, 'uBevel'), Math.max(1, look.bevel * S));
+    gl.uniform1f(U(glassProg, 'uRefract'), look.refract * S);
+    gl.uniform1f(U(glassProg, 'uLens'), look.lens);
+    gl.uniform1f(U(glassProg, 'uChroma'), look.chroma);
+    gl.uniform3f(U(glassProg, 'uTint'), 24 / 255, 26 / 255, 30 / 255);
+    gl.uniform1f(U(glassProg, 'uTintA'), look.tintA);
+    gl.uniform1f(U(glassProg, 'uSat'), look.sat);
+    gl.uniform1f(U(glassProg, 'uGrad'), 0.03);
+    gl.uniform1f(U(glassProg, 'uRim'), 0.55);
+    gl.uniform2f(U(glassProg, 'uLight'), -0.4, -0.85);
+    gl.uniform1f(U(glassProg, 'uClarity'), look.clarity);
+    gl.uniform1f(U(glassProg, 'uShadow'), look.shadow);
+    gl.uniform2f(U(glassProg, 'uTexScale'), 1 / W, 1 / H);
+    gl.uniform2f(U(glassProg, 'uTexOff'), X / W, Y / H);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disable(gl.BLEND);
+  }
+
+  // ------------------------------------------------------------------ страница
+  var PHOTO = [
+    ['#2E5BFF', '#9A5BFF', '#FFD166'],
+    ['#FF7A45', '#FF3D6E', '#FFE29A'],
+    ['#14B8A6', '#2563EB', '#C8F7F0'],
+    ['#EF3E7B', '#7C3AED', '#FFC2E2']
+  ];
+
+  function wrapText(ctx, text, maxW) {
+    var out = [], line = '';
+    text.split(' ').forEach(function (word) {
+      var cand = line ? line + ' ' + word : word;
+      if (!line || ctx.measureText(cand).width <= maxW) line = cand;
+      else { out.push(line); line = word; }
+    });
+    if (line) out.push(line);
+    return out;
+  }
+
+  var doc = null;
+
+  function buildDoc() {
+    var m = document.createElement('canvas').getContext('2d');
+    var pad = 24, maxW = UW - pad * 2, y = 0;
+    var blocks = [];
+
+    function addText(text, size, weight, color, lh, gap) {
+      m.font = weight + ' ' + size + 'px ' + SANS;
+      var lines = wrapText(m, text, maxW);
+      blocks.push({ kind: 'text', lines: lines, size: size, weight: weight,
+        color: color, lh: lh, x: pad, y: y, h: lines.length * lh });
+      y += lines.length * lh + gap;
+    }
+    function addPhoto(h, i) {
+      blocks.push({ kind: 'photo', x: pad, y: y, w: maxW, h: h, i: i });
+      y += h + 20;
+    }
+
+    addText('Жидкое стекло', 33, '800', '#12161C', 39, 10);
+    addText('Движок преломления для Android-панелей. Не размытие: у кромки страница остаётся резкой и гнётся.',
+      15, '400', '#5B616B', 22, 20);
+    addPhoto(148, 0);
+    addText('Панель не видит окно, в котором живёт: страница лежит в отдельной поверхности, и фон снимается через PixelCopy. Снимок приходит вполовину меньше — под морозом разницы не видно, а читать вчетверо меньше.',
+      15, '400', '#3A3D42', 22, 22);
+    addText('Откуда объём', 21, '700', '#12161C', 27, 10);
+    addText('У края страница вытягивается по нормали к скруглению. Сдвиньте панель на текст — буквы изогнутся. Это и отличает стекло от размытого прямоугольника.',
+      15, '400', '#3A3D42', 22, 20);
+    addPhoto(132, 1);
+    addText('Что внутри', 21, '700', '#12161C', 27, 10);
+    addText('OpenGL ES 2.0: копия в половину, гаусс в два прохода, шейдер стекла. Четыре файла Java, minSdk 26, без Gradle и без AndroidX.',
+      15, '400', '#3A3D42', 22, 20);
+    addPhoto(120, 2);
+    addText('Попробуйте', 21, '700', '#12161C', 27, 10);
+    addText('Стенд с живой страницей, переносом стекла и ползунками лежит в репозитории — demo/GlassDemoActivity.java.',
+      15, '400', '#3A3D42', 22, 22);
+    addPhoto(150, 3);
+    addText('Где это работает', 21, '700', '#12161C', 27, 10);
+    addText('В браузере Аура: строка адреса, панель кнопок и нижние меню. Слой необязательный — выключен, и интерфейс обычный, без прозрачности.',
+      15, '400', '#3A3D42', 22, 18);
+    addText('Снимок обновляется кадр за кадром, пока страница едет, и замирает, когда она встала: в покое движок не тратит ни одного кадра.',
+      15, '400', '#3A3D42', 22, 22);
+    addText('Попробовать', 21, '700', '#12161C', 27, 10);
+    addText('Стенд с живой страницей, переносом стекла и ползунками — в demo/GlassDemoActivity.java: собирается на телефоне одной командой.',
+      15, '400', '#3A3D42', 22, 26);
+    addText('MIT · github.com/zelikovpavel556-commits/liquid-glass', 12, '600', '#8A8F98', 17, 40);
+
+    doc = { blocks: blocks, h: y };
+  }
+
+  function drawPhoto(ctx, x, y, w, h, i) {
+    var p = PHOTO[i % PHOTO.length];
+    var g = ctx.createLinearGradient(x, y, x + w, y + h);
+    g.addColorStop(0, p[0]);
+    g.addColorStop(1, p[1]);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(x + 18, y);
+    ctx.arcTo(x + w, y, x + w, y + h, 18);
+    ctx.arcTo(x + w, y + h, x, y + h, 18);
+    ctx.arcTo(x, y + h, x, y, 18);
+    ctx.arcTo(x, y, x + w, y, 18);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.beginPath(); ctx.arc(x + w * 0.28, y + h * 0.32, h * 0.22, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + w * 0.72, y + h * 0.24, h * 0.11, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath(); ctx.arc(x + w * 0.62, y + h * 0.92, h * 0.36, 0, 7); ctx.fill();
+
+    ctx.fillStyle = p[2];
+    ctx.beginPath(); ctx.arc(x + w - 26, y + 24, 7, 0, 7); ctx.fill();
+  }
+
+  function drawArticle(ctx, scroll, zoom, cx, cy) {
+    // страница не должна кончаться в кадре: держим её в своих пределах
+    scroll = Math.max(0, Math.min(scroll, Math.max(0, doc.h - UH)));
+    ctx.fillStyle = '#F7F8FA';
+    ctx.fillRect(0, 0, UW, UH);
+    ctx.save();
+    if (zoom !== 1) {
+      ctx.translate(cx, cy);
+      ctx.scale(zoom, zoom);
+      ctx.translate(-cx, -cy);
+    }
+    for (var i = 0; i < doc.blocks.length; i++) {
+      var b = doc.blocks[i];
+      var yy = b.y - scroll;
+      if (yy > UH + 240 || yy + b.h < -240) continue;
+      if (b.kind === 'photo') {
+        drawPhoto(ctx, b.x, yy, b.w, b.h, b.i);
+      } else {
+        ctx.font = b.weight + ' ' + b.size + 'px ' + SANS;
+        ctx.fillStyle = b.color;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        for (var j = 0; j < b.lines.length; j++) {
+          ctx.fillText(b.lines[j], b.x, yy + (j + 1) * b.lh - b.lh * 0.3);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // код шейдера как страница: стекло преломляет само себя
+  var CODE = [
+    'precision highp float;',
+    'uniform vec2  uPanel;',
+    'uniform vec4  uShape;',
+    'uniform float uRadius;',
+    'uniform float uLip;',
+    'uniform float uRefract;',
+    '',
+    'float sdRound(vec2 p, vec4 r, float rad){',
+    '  vec2 c = r.xy + r.zw * 0.5;',
+    '  vec2 b = r.zw * 0.5;',
+    '  vec2 q = abs(p - c) - (b - rad);',
+    '  return length(max(q, 0.0))',
+    '       + min(max(q.x, q.y), 0.0) - rad;',
+    '}',
+    '',
+    'void main(){',
+    '  float d = sdRound(p, uShape, uRadius);',
+    '',
+    '  vec2 grad = vec2(',
+    '    d - sdRound(p + vec2(1.0, 0.0), uShape, uRadius),',
+    '    d - sdRound(p + vec2(0.0, 1.0), uShape, uRadius));',
+    '  vec2 n = normalize(grad + vec2(1e-5, 1e-5));',
+    '',
+    '  float t = clamp(-d / uLip, 0.0, 1.0);',
+    '  float band = pow(1.0 - t, 2.6);',
+    '',
+    '  vec2 uv = q * uTexScale + uTexOff;',
+    '  vec2 disp = n * uRefract * k * uTexScale;',
+    '',
+    '  vec3 frosted = texture2D(uBlur, uv + disp).rgb;',
+    '  vec3 clear   = texture2D(uSharp, uv + disp).rgb;',
+    '  vec3 col = mix(frosted, clear,',
+    '                max(uClarity, band));',
+    '',
+    '  gl_FragColor = vec4(col, a);',
+    '}'
+  ];
+
+  function drawCode(ctx, scroll, zoom, cx, cy) {
+    ctx.fillStyle = '#0E1116';
+    ctx.fillRect(0, 0, UW, UH);
+    var g = ctx.createRadialGradient(UW * 0.5, UH * 0.3, 0, UW * 0.5, UH * 0.3, UH * 0.8);
+    g.addColorStop(0, 'rgba(46,91,255,0.22)');
+    g.addColorStop(1, 'rgba(14,17,22,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, UW, UH);
+
+    ctx.save();
+    if (zoom !== 1) {
+      ctx.translate(cx, cy);
+      ctx.scale(zoom, zoom);
+      ctx.translate(-cx, -cy);
+    }
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '600 11px ' + MONO;
+    ctx.fillStyle = 'rgba(233,236,241,0.4)';
+    ctx.fillText('GlassShaders.java', 20, 34);
+
+    var lh = 16.5, top = 62;
+    for (var i = 0; i < CODE.length; i++) {
+      var y = top + i * lh - scroll;
+      if (y < -20 || y > UH + 20) continue;
+      var s = CODE[i];
+      ctx.font = '11px ' + MONO;
+      if (s.indexOf('//') === 0) ctx.fillStyle = 'rgba(140,150,165,0.6)';
+      else if (/\b(uniform|void|float|vec2|vec3|vec4|if|return)\b/.test(s)) ctx.fillStyle = '#8FB6FF';
+      else ctx.fillStyle = 'rgba(226,232,240,0.86)';
+      ctx.fillText(s, 20, y);
+    }
+    ctx.restore();
+  }
+
+  function drawIntro(ctx, t) {
+    var g = ctx.createLinearGradient(0, 0, UW * 0.6, UH);
+    g.addColorStop(0, '#0B0E16');
+    g.addColorStop(0.55, '#141A2E');
+    g.addColorStop(1, '#251B3A');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, UW, UH);
+
+    var r = ctx.createRadialGradient(UW * 0.75, UH * 0.18, 0, UW * 0.75, UH * 0.18, UH * 0.55);
+    r.addColorStop(0, 'rgba(90,120,255,0.32)');
+    r.addColorStop(1, 'rgba(90,120,255,0)');
+    ctx.fillStyle = r;
+    ctx.fillRect(0, 0, UW, UH);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#F2F5FA';
+    ctx.font = '800 60px ' + SANS;
+    ctx.fillText('Жидкое', 26, UH * 0.30);
+    ctx.fillText('стекло', 26, UH * 0.30 + 64);
+
+    ctx.fillStyle = 'rgba(198,208,224,0.75)';
+    ctx.font = '400 15px ' + SANS;
+    ctx.fillText('движок из браузера Аура', 28, UH * 0.30 + 106);
+
+    ctx.fillStyle = 'rgba(160,172,192,0.45)';
+    ctx.font = '500 12px ' + MONO;
+    ctx.fillText('openGL es 2.0 · mit', 28, UH - 42);
+  }
+
+  function drawArt(ctx) {
+    var g = ctx.createLinearGradient(0, 0, UW, UH);
+    g.addColorStop(0, '#FF7A45');
+    g.addColorStop(0.45, '#EF3E7B');
+    g.addColorStop(1, '#6D3BFF');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, UW, UH);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.beginPath(); ctx.arc(UW * 0.22, UH * 0.22, 120, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.beginPath(); ctx.arc(UW * 0.86, UH * 0.34, 160, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.14)';
+    ctx.beginPath(); ctx.arc(UW * 0.5, UH * 0.92, 220, 0, 7); ctx.fill();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.font = '800 34px ' + SANS;
+    ctx.textAlign = 'left';
+    ctx.fillText('Цвет', 26, UH * 0.18);
+    ctx.fillText('сквозь стекло', 26, UH * 0.18 + 40);
+  }
+
+  function drawEnd(ctx) {
+    var g = ctx.createLinearGradient(0, 0, 0, UH);
+    g.addColorStop(0, '#0A0D13');
+    g.addColorStop(1, '#161A26');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, UW, UH);
+
+    var r = ctx.createRadialGradient(UW * 0.5, UH * 0.36, 0, UW * 0.5, UH * 0.36, UH * 0.5);
+    r.addColorStop(0, 'rgba(120,90,255,0.28)');
+    r.addColorStop(1, 'rgba(120,90,255,0)');
+    ctx.fillStyle = r;
+    ctx.fillRect(0, 0, UW, UH);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#F2F5FA';
+    ctx.font = '800 34px ' + SANS;
+    ctx.fillText('liquid-glass', UW / 2, UH * 0.40);
+
+    ctx.fillStyle = 'rgba(198,208,224,0.72)';
+    ctx.font = '400 13px ' + SANS;
+    ctx.fillText('движок из Ауры · MIT · OpenGL ES 2', UW / 2, UH * 0.40 + 30);
+
+    ctx.font = '500 11px ' + MONO;
+    ctx.fillStyle = 'rgba(160,172,192,0.55)';
+    ctx.fillText('github.com/zelikovpavel556-commits', UW / 2, UH * 0.40 + 92);
+    ctx.fillText('/liquid-glass', UW / 2, UH * 0.40 + 108);
+  }
+
+  // ------------------------------------------------------------------ сцены
+  var SCENES = [], TOTAL = 1;
+  var clock = 0, paused = false, clean = false, pageSig = null;
+
+  function mix(a, b, k) {
+    var o = {};
+    for (var name in a) {
+      o[name] = (typeof a[name] === 'number' && typeof b[name] === 'number')
+        ? a[name] + (b[name] - a[name]) * k
+        : a[name];
+    }
+    return o;
+  }
+
+  function keysAt(keys, t) {
+    if (t <= keys[0].t) return keys[0];
+    for (var i = 1; i < keys.length; i++) {
+      if (t <= keys[i].t) {
+        var a = keys[i - 1], b = keys[i];
+        var k = (t - a.t) / Math.max(1e-4, b.t - a.t);
+        if (k < 0) k = 0;
+        if (k > 1) k = 1;
+        k = k * k * (3 - 2 * k);
+        return mix(a, b, k);
+      }
+    }
+    return keys[keys.length - 1];
+  }
+
+  function buildScenes() {
+    var bar = { radius: 27, lip: 9, bevel: 18, refract: 8, lens: 0.030, chroma: 0.012,
+      clarity: 0.34, sat: 1.32, tintA: 0.22, shadow: 0.42, blur: 10, inset: 5 };
+    var card = { radius: 28, lip: 9, bevel: 18, refract: 10, lens: 0.020, chroma: 0.010,
+      clarity: 0.28, sat: 1.30, tintA: 0.20, shadow: 0.50, blur: 11, inset: 5 };
+    var pill = { radius: 27, lip: 8, bevel: 16, refract: 8, lens: 0.026, chroma: 0.010,
+      clarity: 0.32, sat: 1.32, tintA: 0.24, shadow: 0.40, blur: 10, inset: 5 };
+
+    function key(t, r, base, over) {
+      var o = { t: t, x: r[0], y: r[1], w: r[2], h: r[3] };
+      var name;
+      for (name in base) o[name] = base[name];
+      if (over) for (name in over) o[name] = over[name];
+      return o;
+    }
+
+    var top = UH * 0.30;
+
+    SCENES = [
+      { // 1. заголовок
+        d: 3.9, static: true, ink: '#F2F5FA',
+        page: function (c, t) { drawIntro(c, t); },
+        keys: [
+          key(0.0, [16, -150, 358, 104], bar, { blur: 11, refract: 12, tintA: 0.16 }),
+          key(0.9, [16, top - 56, 358, 104], bar, { blur: 11, refract: 12, tintA: 0.16 }),
+          key(2.5, [16, top - 56, 358, 104], bar, { blur: 11, refract: 15, tintA: 0.16 }),
+          key(3.3, [16, top + 150, 358, 104], bar, { blur: 11, refract: 10, tintA: 0.16 })
+        ]
+      },
+      { // 2. мороз
+        d: 5.0, ink: '#12161C',
+        page: function (c, t) { drawArticle(c, 20 + t * 14, 1, UW / 2, UH / 2); },
+        keys: [
+          key(0.0, [22, UH + 80, 346, 210], card, { blur: 0, clarity: 0.44, refract: 6 }),
+          key(0.9, [22, 232, 346, 210], card, { blur: 0, clarity: 0.44, refract: 6 }),
+          key(2.1, [22, 232, 346, 210], card, { blur: 12, clarity: 0.30, refract: 8 }),
+          key(3.6, [22, 232, 346, 210], card, { blur: 10, clarity: 0.30, refract: 12 }),
+          key(5.0, [22, 232, 346, 210], card, { blur: 10, clarity: 0.30, refract: 12 })
+        ],
+        caption: ['Мороз', 'гаусс в два прохода · половина разрешения'],
+        param: function (k) { return 'blur ' + Math.round(k.blur) + ' dp'; }
+      },
+      { // 3. преломление по коду движка
+        d: 5.2, ink: '#F2F5FA',
+        page: function (c, t) { drawCode(c, 90 + t * 26, 1.35, UW / 2, UH * 0.44); },
+        keys: [
+          key(0.0, [18, UH * 0.44, 354, 66], bar, { blur: 9, refract: 0, clarity: 0.40, tintA: 0.16 }),
+          key(1.2, [18, UH * 0.44, 354, 66], bar, { blur: 9, refract: 0, clarity: 0.40, tintA: 0.16 }),
+          key(2.6, [18, UH * 0.44, 354, 66], bar, { blur: 9, refract: 18, clarity: 0.40, tintA: 0.16 }),
+          key(4.0, [18, UH * 0.44, 354, 66], bar, { blur: 9, refract: 14, clarity: 0.40, tintA: 0.16 })
+        ],
+        caption: ['Преломление', 'кромка резкая · страница гнётся по нормали'],
+        param: function (k) { return 'refract ' + Math.round(k.refract) + ' dp'; }
+      },
+      { // 4. толщина и хроматика
+        d: 4.6, static: true, ink: '#FFFFFF',
+        page: function (c, t) { drawArt(c); },
+        keys: [
+          key(0.0, [32, UH * 0.36, 326, 226], card, { chroma: 0, lens: 0, clarity: 0.34, tintA: 0.14 }),
+          key(1.4, [32, UH * 0.36, 326, 226], card, { chroma: 0, lens: 0, clarity: 0.34, tintA: 0.14 }),
+          key(3.0, [32, UH * 0.36, 326, 226], card, { chroma: 0.030, lens: 0.06, clarity: 0.34, tintA: 0.14 }),
+          key(4.6, [32, UH * 0.36, 326, 226], card, { chroma: 0.024, lens: 0.05, clarity: 0.34, tintA: 0.14 })
+        ],
+        caption: ['Толщина', 'хроматика только на кромке, не по всей плите'],
+        param: function (k) { return 'chroma ' + k.chroma.toFixed(3); }
+      },
+      { // 5. формы
+        d: 5.4, ink: '#12161C',
+        page: function (c, t) { drawArticle(c, 120 + t * 12, 1, UW / 2, UH / 2); },
+        keys: [
+          key(0.0, [18, 210, 354, 54], bar),
+          key(1.4, [18, 210, 354, 54], bar),
+          key(2.4, [22, 220, 346, 210], card),
+          key(3.6, [96, 300, 198, 54], pill),
+          key(4.6, [18, 250, 354, 54], bar)
+        ],
+        caption: ['Любая форма', 'строка, карточка, кнопка — один шейдер'],
+        param: function (k) { return 'radius ' + Math.round(k.radius) + ' dp'; }
+      },
+      { // 6. живой фон
+        d: 4.8, ink: '#12161C',
+        page: function (c, t) { drawArticle(c, 120 + t * 150, 1, UW / 2, UH / 2); },
+        keys: [
+          key(0.0, [18, UH * 0.42, 354, 60], bar, { refract: 10 }),
+          key(4.8, [18, UH * 0.42, 354, 60], bar, { refract: 10 })
+        ],
+        caption: ['Живой фон', 'мороз едет вместе со страницей, кадр за кадром'],
+        param: function () { return '60 fps'; }
+      },
+      { // 7. без стекла / со стеклом
+        d: 4.8, ink: '#12161C',
+        on: function (t) { return !(t > 1.3 && t < 2.8); },
+        page: function (c, t) { drawArticle(c, 120 + t * 10, 1, UW / 2, UH / 2); },
+        keys: [
+          key(0.0, [22, 238, 346, 210], card),
+          key(4.8, [22, 238, 346, 210], card)
+        ],
+        caption: function (t) {
+          return t > 1.3 && t < 2.8
+            ? ['Без стекла', 'обычная плашка с заливкой']
+            : ['Со стеклом', 'тот же прямоугольник, другой материал'];
+        },
+        param: function () { return ''; }
+      },
+      { // 8. финал
+        d: 5.2, static: true, ink: '#F2F5FA',
+        page: function (c, t) { drawEnd(c); },
+        keys: [
+          key(0.0, [58, UH * 0.40 + 60, 274, 62], pill, { refract: 12, tintA: 0.14, blur: 10 }),
+          key(5.2, [58, UH * 0.40 + 60, 274, 62], pill, { refract: 12, tintA: 0.14, blur: 10 })
+        ],
+        caption: ['Жидкое стекло', 'движок в репозитории · MIT'],
+        param: function () { return ''; }
+      }
+    ];
+
+    TOTAL = SCENES.reduce(function (a, s) { return a + s.d; }, 0);
+  }
+
+  function stateAt(time) {
+    var t0 = 0;
+    for (var i = 0; i < SCENES.length; i++) {
+      var s = SCENES[i];
+      if (time < t0 + s.d || i === SCENES.length - 1) {
+        var t = Math.max(0, time - t0);
+        var k = keysAt(s.keys, t);
+        return {
+          i: i, s: s, t: t,
+          rect: { x: k.x, y: k.y, w: k.w, h: k.h, radius: k.radius },
+          look: k,
+          on: s.on ? s.on(t) : true
+        };
+      }
+      t0 += s.d;
+    }
+  }
+
+  // ------------------------------------------------------------------ экранный слой
+  function roundRect(c, x, y, w, h, r) {
+    r = Math.min(r, Math.min(w, h) / 2);
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function labelOf(st) {
+    switch (st.i) {
+      case 1: return ['Оформление', 'Жидкое стекло'];
+      case 2: return ['liquid-glass'];
+      case 3: return ['Толщина'];
+      case 4: return st.rect.h > 120 ? ['Настройки'] : ['Попробовать'];
+      case 5: return ['aura://glass'];
+      case 6: return ['Жидкое стекло', 'Оформление'];
+      case 7: return ['Открыть на GitHub'];
+    }
+    return null;
+  }
+
+  function drawUI(st) {
+    uctx.setTransform(1, 0, 0, 1, 0, 0);
+    uctx.clearRect(0, 0, W, H);
+    uctx.setTransform(S, 0, 0, S, 0, 0);
+    uctx.textBaseline = 'alphabetic';
+    uctx.textAlign = 'left';
+
+    var r = st.rect;
+    var ink = st.s.ink || '#12161C';
+
+    // выключенный слой: та же плашка, но обычной заливкой
+    if (!st.on) {
+      uctx.save();
+      uctx.shadowColor = 'rgba(10,14,20,0.22)';
+      uctx.shadowBlur = 16;
+      uctx.shadowOffsetY = 7;
+      uctx.fillStyle = 'rgba(250,251,252,0.98)';
+      roundRect(uctx, r.x + 7, r.y + 7, r.w - 14, r.h - 14, r.radius);
+      uctx.fill();
+      uctx.restore();
+    }
+
+    var lab = st.on ? labelOf(st) : null;
+    if (lab) {
+      if (r.h > 120) {
+        uctx.fillStyle = ink;
+        uctx.font = '700 15px ' + SANS;
+        uctx.fillText(lab[0], r.x + 24, r.y + 46);
+        if (lab[1]) {
+          uctx.fillStyle = 'rgba(112,120,134,0.9)';
+          uctx.font = '400 12px ' + SANS;
+          uctx.fillText(lab[1], r.x + 24, r.y + 66);
+        }
+        uctx.fillStyle = 'rgba(112,120,134,0.26)';
+        roundRect(uctx, r.x + 24, r.y + 94, r.w - 48, 12, 6);
+        uctx.fill();
+        uctx.fillStyle = 'rgba(112,120,134,0.16)';
+        roundRect(uctx, r.x + 24, r.y + 120, r.w - 130, 12, 6);
+        uctx.fill();
+      } else {
+        uctx.fillStyle = ink;
+        uctx.font = '600 14px ' + SANS;
+        uctx.textAlign = 'center';
+        uctx.fillText(lab[0], r.x + r.w / 2, r.y + r.h / 2 + 5);
+        uctx.textAlign = 'left';
+      }
+    }
+
+    // подпись сцены
+    var cap = st.s.caption;
+    if (typeof cap === 'function') cap = cap(st.t);
+    if (cap) {
+      var a = 1;
+      if (st.t < 0.35) a = st.t / 0.35;
+      if (st.t > st.s.d - 0.35) a = Math.max(0, (st.s.d - st.t) / 0.35);
+      a = Math.max(0, Math.min(1, a));
+      var cy = UH - 84;
+      uctx.globalAlpha = a;
+      uctx.fillStyle = ink;
+      uctx.globalAlpha = a * 0.35;
+      roundRect(uctx, 24, cy - 36, 26, 3, 2);
+      uctx.fill();
+      uctx.globalAlpha = a;
+      uctx.font = '700 24px ' + SANS;
+      uctx.fillText(cap[0], 24, cy);
+      uctx.fillStyle = 'rgba(112,120,134,0.95)';
+      uctx.font = '400 12.5px ' + SANS;
+      uctx.fillText(cap[1], 24, cy + 21);
+      uctx.globalAlpha = 1;
+    }
+
+    var p = clean ? '' : (st.s.param ? st.s.param(st.look) : '');
+    if (p) {
+      uctx.textAlign = 'right';
+      uctx.font = '500 10.5px ' + MONO;
+      uctx.fillStyle = 'rgba(112,120,134,0.75)';
+      uctx.fillText(p, UW - 20, 30);
+      uctx.textAlign = 'left';
+    }
+
+    if (!clean) {
+      uctx.fillStyle = 'rgba(112,120,134,0.16)';
+      uctx.fillRect(0, 0, UW, 2);
+      uctx.fillStyle = 'rgba(46,91,255,0.85)';
+      uctx.fillRect(0, 0, UW * Math.min(1, clock / TOTAL), 2);
+    }
+
+    // стык круга: короткое затемнение, чтобы ролик не обрывался
+    var fade = 0;
+    if (clock < 0.45) fade = 1 - clock / 0.45;
+    if (clock > TOTAL - 0.7) fade = Math.min(1, (clock - (TOTAL - 0.7)) / 0.7);
+    if (fade > 0) {
+      uctx.fillStyle = 'rgba(8,9,11,' + fade.toFixed(3) + ')';
+      uctx.fillRect(0, 0, UW, UH);
+    }
+
+    if (paused && !clean) {
+      uctx.textAlign = 'center';
+      uctx.font = '600 13px ' + SANS;
+      uctx.fillStyle = 'rgba(112,120,134,0.85)';
+      uctx.fillText('пауза', UW / 2, 30);
+      uctx.textAlign = 'left';
+    }
+  }
+
+  // ------------------------------------------------------------------ кадр
+  function render() {
+    var st = stateAt(clock);
+
+    pctx.setTransform(1, 0, 0, 1, 0, 0);
+    pctx.clearRect(0, 0, W, H);
+    pctx.setTransform(S, 0, 0, S, 0, 0);
+    st.s.page(pctx, st.t, st);
+
+    var sig = st.i + ':' + (st.s.static ? 's' : Math.round(st.t * 60)) + ':' + W;
+    if (sig !== pageSig) {
+      pageSig = sig;
+      uploadPage();
+      blurPage(st.look.blur);
+    } else if (Math.abs(st.look.blur - lastBlur) > 0.05) {
+      blurPage(st.look.blur);
+    }
+
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (st.on) drawPanel(st.rect, st.look);
+
+    drawUI(st);
+  }
+
+  var lastT = 0;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    var dt = lastT ? Math.min(0.05, (now - lastT) / 1000) : 1 / 60;
+    lastT = now;
+    if (!paused) clock = (clock + dt) % TOTAL;
+    render();
+  }
+
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'Space' || e.key === ' ') {
+      paused = !paused;
+      e.preventDefault();
+    } else if (e.key === 'r' || e.key === 'R') {
+      clock = 0;
+      paused = false;
+    } else if (e.key === 'c' || e.key === 'C') {
+      clean = !clean;
+    }
+  });
+
+  uiCan.addEventListener('pointerdown', function () {
+    paused = !paused;
+  });
+
+  window.addEventListener('resize', resize);
+
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
