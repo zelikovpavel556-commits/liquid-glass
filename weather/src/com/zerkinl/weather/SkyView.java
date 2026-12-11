@@ -40,8 +40,9 @@ final class SkyView extends View {
     private final Paint star = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint disc = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wash = new Paint();
 
-    private Shader skyShader, glowShader;
+    private Shader skyShader, glowShader, duskShader;
     private int shW = -1, shH = -1;
     private boolean day = true;
     /** время анимации, секунды */
@@ -94,6 +95,12 @@ final class SkyView extends View {
             glowShader = new RadialGradient(w * 0.74f, h * 0.16f, w * 0.52f,
                     new int[]{day ? 0x66FFE9B4 : 0x598FB6FF, 0x00000000},
                     new float[]{0f, 1f}, Shader.TileMode.CLAMP);
+            // ниже горизонта небо темнее: стекло ложится на сумеречную часть, и
+            // белый текст на нём читается. Края у заливки нет — она начинается с
+            // полной прозрачности, поэтому шва над шторкой не видно
+            duskShader = new LinearGradient(0, h * 0.34f, 0, h,
+                    new int[]{0x00000000, day ? 0x8A0E1B30 : 0x77030610},
+                    null, Shader.TileMode.CLAMP);
         }
 
         bg.setShader(skyShader);
@@ -120,6 +127,9 @@ final class SkyView extends View {
             c.drawCircle(X, Y, R * 0.86f, cloud);
             c.drawCircle(X + R * 0.62f, Y + R * 0.22f, R * 0.68f, cloud);
         }
+
+        wash.setShader(duskShader);
+        c.drawRect(0, h * 0.34f, w, h, wash);
 
         drawCity(c, w, h);
     }
