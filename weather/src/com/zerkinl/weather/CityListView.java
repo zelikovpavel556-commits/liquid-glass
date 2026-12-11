@@ -43,6 +43,9 @@ final class CityListView extends View {
     private List<Cities.City> found = new ArrayList<>();
     private int current;
     private float d;
+    /** прокрутка: строк бывает больше, чем помещается */
+    private float offset, touchY, startOffset, contentH;
+    private boolean moved;
     private Listener listener;
 
     CityListView(Context c) {
@@ -70,27 +73,28 @@ final class CityListView extends View {
         kinds.clear();
         ids.clear();
 
+        c.save();
+        c.translate(0, -offset);
+
         float y = 6 * d;
 
         // «моё местоположение» — всегда первым
         y = row(c, y, w, "◎  Моё местоположение", "по GPS телефона",
-                isMeCurrent() ? "✓" : "", ME, -1, isMeCurrent());
+                isMeCurrent() ? "✓" : "", ME, -1, isMeCurrent(), false);
 
         y = section(c, y, w, "СОХРАНЁННЫЕ");
         for (int i = 0; i < saved.size(); i++) {
             final Cities.City city = saved.get(i);
             final boolean cur = i == current;
             y = row(c, y, w, city.title(), city.me ? "координаты телефона" : "",
-                    cur ? "✓" : "×", cur ? SAVED : REMOVE, i, cur);
-            if (y > getHeight()) return;
+                    cur ? "✓" : "×", SAVED, i, cur, !cur);
         }
 
         if (!found.isEmpty()) {
             y = section(c, y, w, "НАЙДЕНО");
             for (int i = 0; i < found.size(); i++) {
                 final Cities.City city = found.get(i);
-                y = row(c, y, w, city.name, city.country, "+", FOUND, i, false);
-                if (y > getHeight()) return;
+                y = row(c, y, w, city.name, city.country, "+", FOUND, i, false, false);
             }
         } else if (saved.size() == 0) {
             p.setTextAlign(Paint.Align.LEFT);
@@ -99,6 +103,17 @@ final class CityListView extends View {
             p.setColor(FAINT);
             c.drawText("Введите название — найдём координаты", 2 * d, y + 16 * d, p);
         }
+
+        contentH = y + 10 * d;
+        c.restore();
+        if (offset > maxOffset()) {
+            offset = maxOffset();
+            invalidate();
+        }
+    }
+
+    private float maxOffset() {
+        return Math.max(0f, contentH - getHeight());
     }
 
     /**
@@ -106,7 +121,7 @@ final class CityListView extends View {
      * текущего там стоит «✓» — удалять текущий нечего.
      */
     private float row(Canvas c, float top, float w, String title, String sub,
-                      String right, int kind, int id, boolean active) {
+                      String right, int kind, int id, boolean active, boolean remove) {
         final float h = sub.length() > 0 ? 50 * d : 44 * d;
 
         p.setTextAlign(Paint.Align.LEFT);
@@ -127,18 +142,18 @@ final class CityListView extends View {
         if (right.length() > 0) {
             p.setTextAlign(Paint.Align.CENTER);
             p.setTypeface(Typeface.DEFAULT);
-            p.setTextSize(kind == REMOVE ? 17 * d : 14 * d);
-            p.setColor(kind == REMOVE ? FAINT : OK);
+            p.setTextSize(remove ? 17 * d : 14 * d);
+            p.setColor(remove ? FAINT : OK);
             final float rx = w - 16 * d;
             c.drawText(right, rx, top + h / 2f + 5 * d, p);
-
-            if (kind == REMOVE) {
-                add(rx - 22 * d, top + 6 * d, rx + 16 * d, top + h + 4 * d, REMOVE, id);
-            }
         }
 
-        if (kind != REMOVE) {
-            add(0, top - 2 * d, w - (right.length() > 0 ? 34 * d : 0), top + h, kind, id);
+        // название выбирает город, крестик справа — отдельная цель и проверяется
+        // первой, потому что добавлен последним
+        add(0, top - 2 * d, w, top + h, kind, id);
+        if (remove) {
+            final float rx = w - 16 * d;
+            add(rx - 22 * d, top - 2 * d, rx + 16 * d, top + h, REMOVE, id);
         }
         return top + h;
     }
@@ -164,18 +179,38 @@ final class CityListView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (e.getActionMasked() != MotionEvent.ACTION_UP) return true;
-        final float x = e.getX(), y = e.getY();
-        for (int i = rects.size() - 1; i >= 0; i--) {
-            if (!rects.get(i).contains(x, y)) continue;
-            final int kind = kinds.get(i), id = ids.get(i);
-            if (listener == null) return true;
-            if (kind == ME) listener.onMe();
-            else if (kind == SAVED) listener.onSaved(id);
-            else if (kind == REMOVE) listener.onRemove(id);
-            else listener.onFound(id);
-            return true;
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                touchY = e.getY();
+                startOffset = offset;
+                moved = false;
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                float dy = e.getY() - touchY;
+                if (!moved && Math.abs(dy) > 6 * d) moved = true;
+                if (moved) {
+                    offset = Math.max(0f, Math.min(maxOffset(), startOffset - dy));
+                    invalidate();
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                if (moved) return true;
+                final float x = e.getX(), y = e.getY() + offset;
+                for (int i = rects.size() - 1; i >= 0; i--) {
+                    if (!rects.get(i).contains(x, y)) continue;
+                    final int kind = kinds.get(i), id = ids.get(i);
+                    if (listener == null) return true;
+                    if (kind == ME) listener.onMe();
+                    else if (kind == SAVED) listener.onSaved(id);
+                    else if (kind == REMOVE) listener.onRemove(id);
+                    else listener.onFound(id);
+                    return true;
+                }
+                return true;
+            }
+            default:
+                return true;
         }
-        return true;
     }
 }

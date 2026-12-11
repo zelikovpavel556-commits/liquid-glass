@@ -106,12 +106,12 @@ public class WeatherActivity extends Activity {
         @Override
         public void doFrame(long nanos) {
             long now = System.nanoTime();
-            if (now - lastSky > 55_000_000L) {
+            if (now - lastSky > 60_000_000L) {
                 float dt = Math.min(0.2f, (now - lastSky) / 1e9f);
                 lastSky = now;
                 sky.advance(dt);
             }
-            if (now - lastShot > 170_000_000L) {
+            if (now - lastShot > 200_000_000L) {
                 lastShot = now;
                 refreshAll();
             }
@@ -831,20 +831,18 @@ public class WeatherActivity extends Activity {
             return;
         }
 
-        try {
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0, 0,
-                        locListener, Looper.getMainLooper());
+        // провайдеры включаем по одному: если точный доступ не дали, грубый
+        // всё равно должен работать
+        for (String p : new String[]{LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER}) {
+            try {
+                if (!lm.isProviderEnabled(p)) continue;
+                lm.requestLocationUpdates(p, 0, 0, locListener, Looper.getMainLooper());
+            } catch (Throwable ignored) {
+                // этот провайдер недоступен — попробуем другой
             }
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 0, 0,
-                        locListener, Looper.getMainLooper());
-            }
-            ui.postDelayed(locateTimeout, 15000);
-        } catch (SecurityException e) {
-            toast("Нет доступа к геопозиции");
-            topBar.setStatus("");
         }
+        ui.postDelayed(locateTimeout, 15000);
     }
 
     private void stopLocate() {
