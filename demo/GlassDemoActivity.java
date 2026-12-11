@@ -1,6 +1,7 @@
 package com.zerkinl.glass.demo;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -28,6 +29,7 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import com.zerkinl.glass.GlassBackdrop;
+import com.zerkinl.glass.GlassStats;
 import com.zerkinl.glass.GlassView;
 
 import java.util.ArrayList;
@@ -47,17 +49,17 @@ public class GlassDemoActivity extends Activity {
 
     // --- ползунки ---------------------------------------------------------------
     private static final int S_BLUR = 0, S_REFRACT = 1, S_LIP = 2, S_RADIUS = 3,
-            S_LENS = 4, S_CHROMA = 5, S_CLARITY = 6, S_SHADOW = 7, S_TINT = 8,
-            S_WIDTH = 9, S_HEIGHT = 10;
-    private static final int N = 11;
+            S_LENS = 4, S_DEFORM = 5, S_HALO = 6, S_CHROMA = 7, S_CLARITY = 8,
+            S_SHADOW = 9, S_TINT = 10, S_WIDTH = 11, S_HEIGHT = 12;
+    private static final int N = 13;
 
     private static final String[] NAMES = {
             "Мороз", "Преломление", "Кромка", "Скругление", "Толщина",
-            "Хроматика", "Прозрачность", "Тень", "Тонировка",
-            "Ширина, %", "Высота, dp"};
-    private static final int[] MIN = {0, 0, 1, 0, 0, 0, 0, 0, 0, 30, 24};
-    private static final int[] MAX = {40, 30, 24, 60, 60, 40, 100, 100, 140, 100, 180};
-    private static final int[] DEF = {10, 8, 9, 27, 30, 12, 34, 40, 40, 100, 54};
+            "Жидкость", "Ореолы", "Хроматика", "Прозрачность", "Тень",
+            "Тонировка", "Ширина, %", "Высота, dp"};
+    private static final int[] MIN = {0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 30, 24};
+    private static final int[] MAX = {40, 30, 24, 60, 60, 80, 300, 40, 100, 100, 140, 100, 180};
+    private static final int[] DEF = {10, 8, 9, 27, 30, 35, 80, 12, 34, 40, 40, 100, 54};
 
     private final SeekBar[] bars = new SeekBar[N];
     private final TextView[] vals = new TextView[N];
@@ -76,6 +78,9 @@ public class GlassDemoActivity extends Activity {
 
     private float panelX, panelY;
     private int panelW, panelH;
+    /** частота снимка: 0 — каждый кадр */
+    private static final int[] CAPS = {60, 30, 15, 0};
+    private int capIdx = CAPS.length - 1;   // по умолчанию — каждый кадр
     private boolean needShot = true;
 
     // --- страница ---------------------------------------------------------------
@@ -89,6 +94,11 @@ public class GlassDemoActivity extends Activity {
     private final Paint photoPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint circlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF tmp = new RectF();
+    private static final Typeface BOLD = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
+    private static final Typeface REGULAR = Typeface.DEFAULT;
+    /** страница, нарисованная один раз: прокрутка — это блит, а не текст заново */
+    private Bitmap pageCache;
+    private Canvas pageCacheCanvas;
 
     private static final int[][] PHOTOS = {
             {0xFF2E5BFF, 0xFF9A5BFF},
@@ -96,6 +106,21 @@ public class GlassDemoActivity extends Activity {
             {0xFF14B8A6, 0xFF2563EB},
             {0xFFEF3E7B, 0xFF7C3AED},
     };
+
+    // --- счётчик ----------------------------------------------------------------
+    private TextView stats;
+    private long lastFrameNs, statsAt;
+    private float fps;
+    /** снимков в секунду: видно, что даёт кнопка частоты */
+    private int lastCaps;
+    private float capRate;
+    /** сколько стоит отрисовка самой страницы: если растёт — тормозит не стекло */
+    private float pageMs;
+    /** просадки: кадров дольше 25 мс с прошлого обновления счётчика */
+    private int janks;
+    /** аппаратный canvas страницы; false — устройство его не дало */
+    private boolean hwPage = true;
+    private long lastStepNs;
 
     // --- жесты ------------------------------------------------------------------
     private float grabX, grabY, lastY;
@@ -124,6 +149,11 @@ public class GlassDemoActivity extends Activity {
 
         // страница подо всем
         page = new SurfaceView(this);
+        // аппаратному canvas нужен именно этот формат, иначе lockHardwareCanvas
+        // бросает исключение. Софт-канвас блитит кадр 1080p на CPU (10–15 мс
+        // UI-потока), аппаратный — на GPU (десятые доли) — на прокрутке это и
+        // было главным лагом стенда
+        page.getHolder().setFormat(android.graphics.PixelFormat.RGBA_8888);
         root.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         page.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -172,6 +202,20 @@ public class GlassDemoActivity extends Activity {
             @Override public void run() { hint.animate().alpha(0f).setDuration(400).withEndAction(
                     new Runnable() { @Override public void run() { hint.setVisibility(View.GONE); } }); }
         }, 6000);
+
+        // цифры, а не ощущения: время кадра стекла, задержка снимка и частота страницы
+        stats = new TextView(this);
+        stats.setTextSize(11);
+        stats.setTextColor(0xFF3A3D42);
+        stats.setTypeface(Typeface.MONOSPACE);
+        stats.setPadding(Math.round(10 * d), Math.round(5 * d), Math.round(10 * d), Math.round(5 * d));
+        stats.setBackground(round(0xD9FFFFFF, 10));
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.gravity = Gravity.TOP | Gravity.START;
+        slp.leftMargin = Math.round(14 * d);
+        slp.topMargin = Math.round(46 * d);
+        root.addView(stats, slp);
 
         TextView gear = new TextView(this);
         gear.setText("⚙");
@@ -232,6 +276,29 @@ public class GlassDemoActivity extends Activity {
     // --- кадр -------------------------------------------------------------------
 
     private void step() {
+        long now = System.nanoTime();
+        if (lastFrameNs != 0) {
+            float dt = (now - lastFrameNs) / 1e9f;
+            if (dt > 0.0005f) fps = fps * 0.9f + (1f / dt) * 0.1f;
+            // 25 мс — это уже 40 кадров в секунду: пропущенный кадр видно глазом
+            if (dt > 0.025f) janks++;
+        }
+        lastFrameNs = now;
+        if (stats != null && now - statsAt > 250000000L) {
+            float dt = (now - statsAt) / 1e9f;
+            int caps = GlassStats.captures;
+            if (dt > 0.05f) capRate = (caps - lastCaps) / dt;
+            lastCaps = caps;
+            int jankRate = dt > 0.05f ? Math.round(janks / dt) : 0;
+            janks = 0;
+            statsAt = now;
+            stats.setText(String.format(java.util.Locale.US,
+                    "стекло %.1f+%.1f мс · снимок %.0f мс · сн %.0f/с\n"
+                            + "страница %.1f мс · %d просадок/с · %.0f к/с",
+                    GlassStats.frameMs, GlassStats.uploadMs, GlassStats.captureMs,
+                    capRate, pageMs, jankRate, fps));
+        }
+
         if (Math.abs(vel) > 30f) {
             scroll += vel / 60f;
             vel *= 0.94f;
@@ -247,6 +314,9 @@ public class GlassDemoActivity extends Activity {
         }
         if (needShot) {
             needShot = false;
+            // частоту снимка выбирает сам GlassBackdrop: он видит, сколько стоит
+            // чтение, и сам берёт реже, когда оно дорогое. Ручное «через кадр»
+            // здесь только мешало — движок и страница боролись за один кадр
             backdrop.refresh();
         }
     }
@@ -270,8 +340,12 @@ public class GlassDemoActivity extends Activity {
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (onPanel && e.getPointerCount() == 1) {
-                    panelX = e.getX() - grabX;
-                    panelY = e.getY() - grabY;
+                    float nx = e.getX() - grabX;
+                    float ny = e.getY() - grabY;
+                    // стекло жидкое: тело отстаёт от пальца и пружинит обратно
+                    glass.kick(nx - panelX, ny - panelY);
+                    panelX = nx;
+                    panelY = ny;
                     layoutPanel();
                     needShot = true;
                 } else if (!onPanel && e.getPointerCount() == 1) {
@@ -318,6 +392,8 @@ public class GlassDemoActivity extends Activity {
         glass.setBevel(lip + 9 * d);
         glass.setRadius(value(S_RADIUS) * d);
         glass.setLens(value(S_LENS) / 1000f);
+        glass.setLiquid(value(S_DEFORM) / 1000f);
+        glass.setHalo(value(S_HALO) / 100f);
         glass.setChroma(value(S_CHROMA) / 1000f);
         glass.setClarity(value(S_CLARITY) / 100f);
         glass.setShadow(value(S_SHADOW) / 100f);
@@ -343,11 +419,15 @@ public class GlassDemoActivity extends Activity {
         if (panelY + panelH > screenH) panelY = screenH - panelH;
 
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panel.getLayoutParams();
-        lp.width = panelW;
-        lp.height = panelH;
-        lp.leftMargin = Math.round(panelX);
-        lp.topMargin = Math.round(panelY);
-        panel.setLayoutParams(lp);
+        if (lp.width != panelW || lp.height != panelH) {
+            lp.width = panelW;
+            lp.height = panelH;
+            panel.setLayoutParams(lp);
+        }
+        // перенос трансляцией: перекладывать всю иерархию на каждое движение пальца
+        // — это measure/layout, а не движение
+        panel.setX(panelX);
+        panel.setY(panelY);
     }
 
     private int value(int i) {
@@ -437,6 +517,26 @@ public class GlassDemoActivity extends Activity {
         plp.topMargin = Math.round(10 * d);
         col.addView(presets, plp);
 
+        // как часто снимать страницу: главный рычаг, его и надо щупать
+        LinearLayout tools = new LinearLayout(this);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView fps = button("Снимок: сам");
+        fps.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                capIdx = (capIdx + 1) % CAPS.length;
+                backdrop.captureFps(CAPS[capIdx]);
+                ((TextView) v).setText(CAPS[capIdx] == 0
+                        ? "Снимок: сам" : "Снимок " + CAPS[capIdx] + "/с");
+                needShot = true;
+            }
+        });
+        tools.addView(fps, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = Math.round(8 * d);
+        col.addView(tools, tlp);
+
         return col;
     }
 
@@ -496,9 +596,9 @@ public class GlassDemoActivity extends Activity {
 
     private void preset(int idx) {
         final int[][] sets = {
-                {10, 8, 9, 27, 30, 12, 34, 40, 40, 100, 54},    // строка адреса
-                {11, 11, 9, 32, 25, 12, 32, 40, 40, 92, 64},     // панель кнопок
-                {11, 10, 9, 28, 20, 10, 28, 50, 40, 86, 112},    // карточка меню
+                {10, 8, 9, 27, 30, 35, 90, 12, 34, 40, 40, 100, 54},   // строка адреса
+                {11, 11, 9, 32, 25, 30, 80, 12, 32, 40, 40, 92, 64},    // панель кнопок
+                {11, 10, 9, 28, 20, 25, 70, 10, 28, 50, 40, 86, 112},   // карточка меню
         };
         int[] v = sets[idx];
         for (int i = 0; i < N; i++) setBar(i, v[i]);
@@ -561,13 +661,13 @@ public class GlassDemoActivity extends Activity {
             switch (b.kind) {
                 case H1:
                     p.setTextSize(30 * d);
-                    p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+                    p.setTypeface(BOLD);
                     b.lines = wrap(b.text, p, maxW);
                     b.h = b.lines.length * 38 * d;
                     break;
                 case H2:
                     p.setTextSize(21 * d);
-                    p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+                    p.setTypeface(BOLD);
                     b.lines = wrap(b.text, p, maxW);
                     b.h = b.lines.length * 28 * d;
                     break;
@@ -598,6 +698,12 @@ public class GlassDemoActivity extends Activity {
         contentH = y + 40 * d;
         drawnScroll = -1f;
         clampScroll();
+        // кэш страницы соберётся сам, если аппаратный canvas окажется недоступен
+        if (pageCache != null) {
+            pageCache.recycle();
+            pageCache = null;
+            pageCacheCanvas = null;
+        }
     }
 
     private void add(int kind, String text, int photo) {
@@ -636,52 +742,101 @@ public class GlassDemoActivity extends Activity {
     private void drawPage() {
         SurfaceHolder h = page.getHolder();
         if (h.getSurface() == null || !h.getSurface().isValid()) return;
+        final long t0 = System.nanoTime();
         Canvas c = null;
+        boolean hw = false;
         try {
-            c = h.lockCanvas();
-            if (c == null) return;
-            int w = c.getWidth();
-            float pad = 22 * d;
-            c.drawColor(0xFFF7F8FA);
-            c.save();
-            c.translate(0, -scroll);
-
-            for (Block b : blocks) {
-                if (b.y + b.h < scroll - 200 || b.y > scroll + c.getHeight() + 200) continue;
-                switch (b.kind) {
-                    case H1:
-                        textPaint.setTextSize(30 * d);
-                        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-                        textPaint.setColor(0xFF121316);
-                        drawLines(c, b, pad, 0);
-                        break;
-                    case H2:
-                        textPaint.setTextSize(21 * d);
-                        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-                        textPaint.setColor(0xFF121316);
-                        drawLines(c, b, pad, 0);
-                        break;
-                    case P:
-                        textPaint.setTextSize(15 * d);
-                        textPaint.setTypeface(Typeface.DEFAULT);
-                        textPaint.setColor(0xFF3A3D42);
-                        drawLines(c, b, pad, 0);
-                        break;
-                    case CAPTION:
-                        textPaint.setTextSize(12 * d);
-                        textPaint.setTypeface(Typeface.DEFAULT);
-                        textPaint.setColor(0xFF8A8F98);
-                        drawLines(c, b, pad, 0);
-                        break;
-                    case PHOTO:
-                        drawPhoto(c, b, pad, w);
-                        break;
+            if (hwPage) {
+                try {
+                    c = h.lockHardwareCanvas();
+                    hw = c != null;
+                } catch (Throwable t) {
+                    // телефон не дал аппаратный canvas: дальше софт, как раньше
+                    hwPage = false;
                 }
             }
-            c.restore();
+            if (c == null) {
+                // софт-канвас: текст заново каждый кадр слишком дорог, поэтому одна
+                // картинка на всю страницу и блит. Аппаратному canvas битмап не
+                // нужен и вреден: страница выше предела текстуры, её пришлось бы
+                // резать на куски и заливать в видеопамять заново
+                if (pageCache == null) renderPageCache(page.getWidth());
+                c = h.lockCanvas();
+                if (c == null) return;
+            }
+            c.drawColor(0xFFF7F8FA);
+            if (hw || pageCache == null) {
+                c.save();
+                c.translate(0, -scroll);
+                drawBlocks(c, c.getWidth());
+                c.restore();
+            } else {
+                c.drawBitmap(pageCache, 0, -scroll, null);
+            }
         } finally {
             if (c != null) h.unlockCanvasAndPost(c);
         }
+        pageMs = (System.nanoTime() - t0) / 1000000f;
+    }
+
+    private void drawBlocks(Canvas c, int w) {
+        float pad = 22 * d;
+        for (Block b : blocks) {
+            switch (b.kind) {
+                case H1:
+                    textPaint.setTextSize(30 * d);
+                    textPaint.setTypeface(BOLD);
+                    textPaint.setColor(0xFF121316);
+                    drawLines(c, b, pad, 0);
+                    break;
+                case H2:
+                    textPaint.setTextSize(21 * d);
+                    textPaint.setTypeface(BOLD);
+                    textPaint.setColor(0xFF121316);
+                    drawLines(c, b, pad, 0);
+                    break;
+                case P:
+                    textPaint.setTextSize(15 * d);
+                    textPaint.setTypeface(REGULAR);
+                    textPaint.setColor(0xFF3A3D42);
+                    drawLines(c, b, pad, 0);
+                    break;
+                case CAPTION:
+                    textPaint.setTextSize(12 * d);
+                    textPaint.setTypeface(REGULAR);
+                    textPaint.setColor(0xFF8A8F98);
+                    drawLines(c, b, pad, 0);
+                    break;
+                case PHOTO:
+                    drawPhoto(c, b, pad, w);
+                    break;
+            }
+        }
+    }
+
+    /** вся страница одним битмапом, чтобы прокрутка была блитом, а не текстом */
+    private void renderPageCache(int w) {
+        if (w <= 0 || contentH <= 0) return;
+        int h = Math.max(1, Math.round(contentH));
+        if (pageCache != null && pageCache.getWidth() == w && pageCache.getHeight() == h) {
+            pageCacheCanvas.drawColor(0xFFF7F8FA);
+            drawBlocks(pageCacheCanvas, w);
+            return;
+        }
+        Bitmap b;
+        try {
+            b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            if (pageCache != null) pageCache.recycle();
+            pageCache = null;
+            pageCacheCanvas = null;
+            return;
+        }
+        if (pageCache != null) pageCache.recycle();
+        pageCache = b;
+        pageCacheCanvas = new Canvas(b);
+        pageCacheCanvas.drawColor(0xFFF7F8FA);
+        drawBlocks(pageCacheCanvas, w);
     }
 
     private void drawLines(Canvas c, Block b, float x, float extra) {

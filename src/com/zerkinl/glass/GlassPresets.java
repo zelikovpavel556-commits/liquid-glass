@@ -26,6 +26,8 @@ public final class GlassPresets {
         g.setBevel(18 * d);
         g.setRefract(8 * d);
         g.setLens(0.030f);
+        g.setLiquid(0.035f);
+        g.setHalo(0.9f);
         g.setClarity(0.34f);
         g.setChroma(0.012f);
         g.setShadow(0.40f);
@@ -42,6 +44,8 @@ public final class GlassPresets {
         g.setBevel(18 * d);
         g.setRefract(11 * d);
         g.setLens(0.025f);
+        g.setLiquid(0.030f);
+        g.setHalo(0.8f);
         g.setClarity(0.32f);
         g.setChroma(0.012f);
         g.setShadow(0.40f);
@@ -58,6 +62,8 @@ public final class GlassPresets {
         g.setBevel(18 * d);
         g.setRefract(10 * d);
         g.setLens(0.020f);
+        g.setLiquid(0.025f);
+        g.setHalo(0.7f);
         g.setClarity(0.28f);
         g.setChroma(0.010f);
         g.setShadow(0.50f);
