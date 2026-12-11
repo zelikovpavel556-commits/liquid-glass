@@ -69,6 +69,9 @@ public class GlassDemoActivity extends Activity {
     private int screenW, screenH;
 
     private SurfaceView page;
+    /** та же страница обычным View: снимок для стекла рисуется, а не читается */
+    private PageView pageView;
+    private boolean viewPage;
     private FrameLayout panel;
     private GlassView glass;
     private TextView label;
@@ -161,6 +164,14 @@ public class GlassDemoActivity extends Activity {
             @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { rebuild(w); }
             @Override public void surfaceDestroyed(SurfaceHolder h) { }
         });
+
+        // та же страница, но обычным View: под панелью нет поверхности, и стекло
+        // снимает её отрисовкой в маленький битмап — так работает универсальный путь
+        pageView = new PageView(this);
+        pageView.setBackgroundColor(0xFFF7F8FA);
+        pageView.setVisibility(View.GONE);
+        root.addView(pageView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // стекло
         panel = new FrameLayout(this);
@@ -308,7 +319,8 @@ public class GlassDemoActivity extends Activity {
         }
         clampScroll();
         if (scroll != drawnScroll) {
-            drawPage();
+            if (viewPage) pageView.invalidate();
+            else drawPage();
             drawnScroll = scroll;
             needShot = true;
         }
@@ -318,6 +330,24 @@ public class GlassDemoActivity extends Activity {
             // чтение, и сам берёт реже, когда оно дорогое. Ручное «через кадр»
             // здесь только мешало — движок и страница боролись за один кадр
             backdrop.refresh();
+        }
+    }
+
+    /** Страница, нарисованная обычным View: её и снимает универсальный путь. */
+    private final class PageView extends View {
+        PageView(android.content.Context c) { super(c); }
+
+        @Override protected void onDraw(Canvas c) {
+            final long t0 = System.nanoTime();
+            c.drawColor(0xFFF7F8FA);
+            c.save();
+            c.translate(0, -scroll);
+            drawBlocks(c, getWidth());
+            c.restore();
+            // это время записи в display list, а не работы GPU: у обычного View
+            // на UI-потоке остаётся именно оно. Снимок для стекла рисует этот же
+            // onDraw в софт-канвас — его время уже считается как «снимок»
+            if (c.isHardwareAccelerated()) pageMs = (System.nanoTime() - t0) / 1000000f;
         }
     }
 
@@ -407,6 +437,24 @@ public class GlassDemoActivity extends Activity {
             layoutPanel();
             needShot = true;
         }
+        glass.refresh();
+    }
+
+    /**
+     * Переключение источника картинки под стеклом: поверхность (как видео в ленте,
+     * снимок через PixelCopy) или обычный View (снимок отрисовкой). Второй путь и
+     * есть универсальность: он работает над чем угодно.
+     */
+    private void setPageMode(boolean views) {
+        viewPage = views;
+        if (views && blocks.isEmpty()) rebuild(screenW);
+        page.setVisibility(views ? View.GONE : View.VISIBLE);
+        pageView.setVisibility(views ? View.VISIBLE : View.GONE);
+        // явно сказали, что снимать; null — снова искать поверхность самому
+        backdrop.content(views ? pageView : null);
+        if (views) pageView.invalidate();
+        drawnScroll = -1f;
+        needShot = true;
         glass.refresh();
     }
 
@@ -531,7 +579,19 @@ public class GlassDemoActivity extends Activity {
             }
         });
         tools.addView(fps, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView mode = button("Страница: поверхность");
+        mode.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                setPageMode(!viewPage);
+                ((TextView) v).setText(viewPage ? "Страница: View" : "Страница: поверхность");
+            }
+        });
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        mlp.leftMargin = Math.round(8 * d);
+        tools.addView(mode, mlp);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.topMargin = Math.round(8 * d);
@@ -640,7 +700,7 @@ public class GlassDemoActivity extends Activity {
         add(H1, "Жидкое стекло", 0);
         add(CAPTION, "Движок из браузера Аура · OpenGL ES 2.0", 0);
         add(PHOTO, null, 0);
-        add(P, "Панель не рисует размытие по картинке, которую видит окно: страница живёт в отдельной поверхности, и снять её можно только через PixelCopy. Снимок приходит вполовину меньше — под морозом разницы не видно, а читать вчетверо меньше.", 0);
+        add(P, "Панель не рисует размытие по картинке, которую видит окно: страница либо живёт в отдельной поверхности и снимается через PixelCopy, либо рисуется обычным View, и тогда её область просто перерисовывается в маленький битмап. Второй путь дешевле и работает над чем угодно — переключите его кнопкой в настройках.", 0);
         add(H2, "Откуда берётся объём", 0);
         add(P, "У самой кромки страница остаётся резкой и вытягивается наружу по нормали. Это преломление, и именно оно превращает размытый прямоугольник в плитку стекла. Сдвиньте панель на текст: буквы у края изогнутся.", 0);
         add(PHOTO, null, 1);
@@ -698,6 +758,7 @@ public class GlassDemoActivity extends Activity {
         contentH = y + 40 * d;
         drawnScroll = -1f;
         clampScroll();
+        if (pageView != null) pageView.invalidate();
         // кэш страницы соберётся сам, если аппаратный canvas окажется недоступен
         if (pageCache != null) {
             pageCache.recycle();
@@ -733,7 +794,8 @@ public class GlassDemoActivity extends Activity {
     }
 
     private void clampScroll() {
-        int vh = page.getHeight();
+        int vh = viewPage ? pageView.getHeight() : page.getHeight();
+        if (vh <= 0) vh = screenH;
         float max = Math.max(0, contentH - vh);
         if (scroll < 0) scroll = 0;
         if (scroll > max) scroll = max;

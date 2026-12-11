@@ -5,7 +5,7 @@
 стоит в браузере **Аура** — здесь он вынут из браузера целиком и ничего про
 браузер не знает.
 
-Ни одного лишнего файла: пять классов Java, OpenGL ES 2.0, minSdk 26. Без
+Ни одного лишнего файла: шесть классов Java, OpenGL ES 2.0, minSdk 26. Без
 Gradle, без AndroidX, без Kotlin, без ресурсов и разметки — кладёте `.java` в
 свой проект и пользуетесь.
 
@@ -24,7 +24,7 @@ backdrop.pad(dp(12)).fallback(0xFF202124).refresh();
 | `GlassView.java` | `TextureView` с собственным EGL-контекстом; рисует стекло по картинке фона |
 | `GlassScene.java` | GL-программы, текстуры, FBO: гаусс в два прохода и сам шейдер стекла |
 | `GlassShaders.java` | GLSL ES 2.0: `BLUR` и `GLASS` |
-| `GlassBackdrop.java` | снимок того, что за панелью, через `PixelCopy` — переносимая замена «браузерной» обвязки |
+| `GlassBackdrop.java` | снимок того, что за панелью: `PixelCopy` для `SurfaceView`, отрисовка в битмап для обычных View |
 | `GlassStats.java` | время кадра и время снимка в миллисекундах — для отладки и счётчика на экране |
 | `GlassPresets.java` | вылизанные на живом браузере значения: `bar()`, `panel()`, `sheet()` |
 
@@ -61,8 +61,10 @@ sh demo/build.sh
 
 Стекло не видит окно, в котором живёт. Страница, видео, чужая поверхность —
 это `SurfaceView`, они вне обычной отрисовки, и `Canvas` их не прочитает.
-Поэтому картинку приносит `GlassBackdrop`: он находит `SurfaceView` под
-панелью, снимает область через `PixelCopy` и отдаёт её в `GlassView`.
+Поэтому картинку приносит `GlassBackdrop`: находит `SurfaceView` под панелью и
+снимает область через `PixelCopy`. Если поверхности нет — а это большинство
+экранов — он рисует область панели из обычного вида прямо в маленький битмап
+(см. «Стекло над обычными View»). В обоих случаях дальше всё одинаково.
 
 Дальше всё на GPU, два маленьких прохода и сам шейдер:
 
@@ -204,10 +206,40 @@ backdrop.downscale(3);       // ещё дешевле, если панель б�
 `GlassBackdrop`: `pad(px)` — запас страницы вокруг панели, `downscale(1…4)` —
 во сколько раз мельче снимок, `captureFps(n)` — не чаще n раз в секунду
 (`0` — подбирать самому по цене чтения), `fallback(argb)` — заливка, когда
-снимать нечего.
+снимать нечего, `content(view)` — что снимать, если под панелью нет
+`SurfaceView`.
 
 `GlassPresets` уже содержит три набора: `bar()` для строки адреса, `panel()`
 для панели кнопок, `sheet()` для карточки меню.
+
+## Стекло над обычными View
+
+Большинство экранов — не поверхность, а обычные View: текст, карточки, карта,
+обложка. Для них `PixelCopy` не нужен и не подходит; `GlassBackdrop` рисует
+область панели сам:
+
+```java
+// панель и страница — соседи в одном контейнере, страница ниже по z
+backdrop.content(pageView);   // или не звать: сосед найдётся сам
+backdrop.refresh();           // при прокрутке/изменении страницы
+```
+
+Что важно знать:
+
+- **Рисуется только эта область.** В битмап попадает панель плюс `pad`, не
+  экран: 300×200 px — это доли миллисекунды, а не кадр целиком;
+- **Это дешевле снимка поверхности.** Нет чтения видеопамяти и нет ожидания
+  композитора, поэтому счётчик `снимок` на обычных View заметно меньше;
+- **Идёт на UI-потоке.** Поэтому порог авто-подбора строже, чем у `PixelCopy`:
+  дороже 4 мс — частота снимка падает сама;
+- **Содержимое должно быть видно.** Фон панели берётся из `fallback(argb)`,
+  если у вида нет своей заливки;
+- **Не передавайте контейнер, внутри которого лежит панель** — стекло снимет
+  само себя. Нужен вид, который нарисован *под* панелью.
+
+Без `content()` вид ищется сам: ближайший сосед панели снизу по z-порядку,
+который накрывает её центр. В обычной разметке `контейнер → страница → панель`
+этого достаточно.
 
 ## Включение и выключение
 
@@ -277,7 +309,8 @@ the **Aura** browser, extracted whole.
 Four plain Java files, OpenGL ES 2.0, minSdk 26, no Gradle / AndroidX / Kotlin /
 resources. `GlassView` wraps its own EGL context on a `TextureView`; the caller
 supplies the picture behind the panel — `GlassBackdrop` grabs it with `PixelCopy`
-from a `SurfaceView` at half resolution and refreshes it per scroll frame.
+from a `SurfaceView` at half resolution, or draws it from a plain View into a small
+bitmap when there is no surface, and refreshes it per scroll frame.
 `GlassPresets` holds the tuned values used in the browser.
 
 Enable with `GlassView.enabled = true` (off by default, so the view stays

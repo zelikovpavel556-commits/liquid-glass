@@ -1,6 +1,7 @@
 package com.zerkinl.glass;
 
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,6 +18,13 @@ import android.view.ViewParent;
  * <p>Само стекло окно не видит: страница, видео, чужая поверхность живут в
  * SurfaceView, мимо обычной отрисовки. Читать их можно только через
  * {@link PixelCopy}, поэтому снимок делает этот класс, а не движок.
+ *
+ * <p>Обычные View снимаются иначе, и это важно для универсальности: если под
+ * панелью нет SurfaceView, содержимое рисуется прямо в маленький битмап
+ * ({@link #content(View)} или ближайший сосед снизу по z-порядку). Так стекло
+ * работает над чем угодно — списком, картой, картинкой, своим же экраном, — и
+ * это дешевле {@code PixelCopy}: нет чтения видеопамяти, только отрисовка
+ * области панели.
  *
  * <pre>
  *   GlassBackdrop backdrop = new GlassBackdrop(panelView, glassView);
@@ -82,6 +90,11 @@ public final class GlassBackdrop {
     // приходится перепроверять — вкладку могли пересоздать
     private View page;
     private long pageAt;
+
+    /** вид, который лежит за панелью: задан снаружи или найден сам */
+    private View content;
+    /** найденный автоматически сосед, чтобы не искать его каждый кадр */
+    private View autoView;
     private final Rect vis = new Rect();
     private final Rect shotRect = new Rect();
     private final Rect from = new Rect();
@@ -150,9 +163,29 @@ public final class GlassBackdrop {
         return this;
     }
 
+    /**
+     * Что снимать, если под панелью нет {@link SurfaceView}: обычный вид, который
+     * лежит за панелью (страница, список, карта, картинка на весь экран).
+     *
+     * <p>Без этого вызова вид ищется сам — ближайший сосед панели снизу по
+     * z-порядку, который перекрывает её центр. Этого хватает в обычной
+     * разметке, но если содержимое нарисовано родителем (фон, свой {@code onDraw})
+     * или лежит в другой ветке, лучше сказать прямо.
+     *
+     * <p>{@code null} возвращает автоматический выбор. Рисуется только этот вид,
+     * поэтому не передавайте сюда контейнер, внутри которого лежит сама панель:
+     * стекло снимет само себя.
+     */
+    public GlassBackdrop content(View v) {
+        content = v;
+        autoView = null;
+        lastAt = 0;
+        return this;
+    }
+
     /** Есть ли под панелью живая поверхность. */
     public boolean overSurface() {
-        return findSurface() != null;
+        return content == null && findSurface() != null;
     }
 
     /** Один снимок. Можно звать каждый кадр: лишние вызовы отсеиваются. */
@@ -174,13 +207,25 @@ public final class GlassBackdrop {
         if (!hasFreeShot()) return;
         lastAt = now;
 
-        View surface = findSurface();
-        if (surface == null) {
+        // если вид за панелью задан явно, поверхность не ищем: это лишний обход
+        if (content == null) {
+            View surface = findSurface();
+            if (surface != null) {
+                try {
+                    capture((SurfaceView) surface);
+                } catch (Throwable t) {
+                    tint();
+                }
+                return;
+            }
+        }
+        View target = content != null ? content : autoContent();
+        if (target == null || target.getWidth() <= 0 || target.getHeight() <= 0) {
             tint();
             return;
         }
         try {
-            capture((SurfaceView) surface);
+            render(target);
         } catch (Throwable t) {
             tint();
         }
@@ -383,6 +428,138 @@ public final class GlassBackdrop {
                 }
             }
         };
+    }
+
+    // --- снимок обычного вида ------------------------------------------------------
+
+    /**
+     * Область за панелью, нарисованная прямо в битмап. Без {@code PixelCopy}:
+     * обычный вид и так рисуется на CPU, а под морозом мелкий битмап неотличим
+     * от полноэкранного снимка. Стоит это меньше, чем чтение видеопамяти, но
+     * происходит на UI-потоке — поэтому частота тоже подбирается по замеру.
+     */
+    private void render(View target) {
+        final int[] at = panelAt;
+        final int[] ct = surfaceAt;
+        panel.getLocationInWindow(at);
+        target.getLocationInWindow(ct);
+
+        final int pw = panel.getWidth();
+        final int ph = panel.getHeight();
+        final int tw = target.getWidth();
+        final int th = target.getHeight();
+        if (pw <= 0 || ph <= 0 || tw <= 0 || th <= 0) {
+            tint();
+            return;
+        }
+
+        // панель с запасом, но только в пределах самого вида: за его краем пусто
+        final int pad = padPx;
+        int l = Math.max(ct[0], at[0] - pad);
+        int t = Math.max(ct[1], at[1] - pad);
+        int r = Math.min(ct[0] + tw, at[0] + pw + pad);
+        int b = Math.min(ct[1] + th, at[1] + ph + pad);
+        if (r - l < 8 || b - t < 8) {
+            tint();
+            return;
+        }
+
+        final Rect from = this.from;
+        int sc = downscale > 1 ? downscale : 1;
+        while (sc < 4 && Math.max(r - l, b - t) / sc > MAX_SIDE) sc++;
+        final int dw = Math.max(1, (r - l) / sc);
+        final int dh = Math.max(1, (b - t) / sc);
+
+        from.set((at[0] - l) / sc, (at[1] - t) / sc,
+                (at[0] - l + pw) / sc, (at[1] - t + ph) / sc);
+        from.intersect(0, 0, dw, dh);
+        if (from.isEmpty()) {
+            tint();
+            return;
+        }
+        // margin в пикселях вида: движок сам пересчитает его в пиксели картинки
+        final float margin = Math.max(0, Math.min(Math.min(at[0] - l, at[1] - t),
+                Math.min(r - (at[0] + pw), b - (at[1] + ph))));
+
+        Bitmap bitmap = takeShot(dw, dh);
+        if (bitmap == null) {
+            tint();
+            return;
+        }
+        final int slot = shotSlot(bitmap);
+
+        final long t0 = System.nanoTime();
+        Canvas cv = new Canvas(bitmap);
+        // фон обязателен: у вида может не быть своей заливки, и без него
+        // прозрачные места стали бы мусором под морозом
+        cv.drawColor(fallbackColor != 0 ? fallbackColor : 0xFF202020);
+        cv.translate(ct[0] - l, ct[1] - t);
+        if (sc > 1) cv.scale(1f / sc, 1f / sc);
+        try {
+            target.draw(cv);
+        } catch (Throwable ignored) {
+            // вид может отказаться рисоваться в чужой canvas — покажем фон
+        }
+        final long rt = System.nanoTime() - t0;
+        GlassStats.captureMs = rt / 1000000f;
+        GlassStats.captures++;
+        contentTune(rt / 1000000f);
+
+        try {
+            glass.setBackdrop(bitmap, from, margin, release(slot));
+        } catch (Throwable t3) {
+            freeShot(slot);
+            tint();
+        }
+    }
+
+    /** Отрисовка вида идёт на UI-потоке, поэтому порог строже, чем у PixelCopy. */
+    private void contentTune(float rt) {
+        if (!autoGap) return;
+        if (rt <= 4f) {
+            minGap = 0;
+            return;
+        }
+        minGap = Math.min(66, Math.max(16, Math.round(rt * 2f)));
+    }
+
+    /** Какой вид снимать, когда за панелью нет поверхности. */
+    private View autoContent() {
+        View v = autoView;
+        if (v != null && v.isAttachedToWindow() && shown(v) && v.getWidth() > 0) return v;
+        autoView = findBehind();
+        return autoView;
+    }
+
+    /**
+     * Ближайший вид, нарисованный под панелью: сосед снизу по z-порядку, чей
+     * прямоугольник накрывает её центр. Идём от панели вверх по дереву, пока
+     * такой сосед не найдётся.
+     */
+    private View findBehind() {
+        panel.getLocationInWindow(panelAt);
+        cx = panelAt[0] + panel.getWidth() / 2;
+        cy = panelAt[1] + panel.getHeight() / 2;
+        View child = panel;
+        ViewParent parent = panel.getParent();
+        while (parent instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) parent;
+            int idx = g.indexOfChild(child);
+            // раньше в списке — ниже по z: панель всегда сверху
+            for (int i = idx - 1; i >= 0; i--) {
+                View s = g.getChildAt(i);
+                if (s.getVisibility() != View.VISIBLE || s.getAlpha() == 0f) continue;
+                if (s.getWidth() <= 0 || s.getHeight() <= 0) continue;
+                int[] st = surfaceAt;
+                s.getLocationInWindow(st);
+                if (cx < st[0] || cx >= st[0] + s.getWidth()) continue;
+                if (cy < st[1] || cy >= st[1] + s.getHeight()) continue;
+                return s;
+            }
+            child = g;
+            parent = g.getParent();
+        }
+        return null;
     }
 
     private void tint() {
