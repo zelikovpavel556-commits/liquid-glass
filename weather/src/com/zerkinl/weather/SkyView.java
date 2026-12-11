@@ -41,6 +41,14 @@ final class SkyView extends View {
     private final Paint disc = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint wash = new Paint();
+    private final Paint rain = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint flake = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fog = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /** 0 ясно, 1 облака, 2 туман, 3 дождь, 4 снег, 5 гроза */
+    private int kind;
+    private float[] dropX, dropY, dropV, dropL;
+    private float[] flakeX, flakeY, flakeV, flakeR;
 
     private Shader skyShader, glowShader, duskShader;
     private int shW = -1, shH = -1;
@@ -71,6 +79,13 @@ final class SkyView extends View {
         if (day == d) return;
         day = d;
         shW = -1;
+        invalidate();
+    }
+
+    /** Что происходит в небе: дождь, снег, гроза, туман. */
+    void setKind(int k) {
+        if (kind == k) return;
+        kind = k;
         invalidate();
     }
 
@@ -132,6 +147,79 @@ final class SkyView extends View {
         c.drawRect(0, h * 0.34f, w, h, wash);
 
         drawCity(c, w, h);
+
+        // осадки — уже поверх города, иначе они выглядят нарисованными на нём
+        if (kind == 3 || kind == 5) drawRain(c, w, h);
+        if (kind == 4) drawSnow(c, w, h);
+        if (kind == 2) drawFog(c, w, h);
+    }
+
+    /** Дождь: короткие штрихи с наклоном. Плотность и скорость — по ширине экрана. */
+    private void drawRain(Canvas c, float w, float h) {
+        if (dropX == null) {
+            int n = 80;
+            dropX = new float[n];
+            dropY = new float[n];
+            dropV = new float[n];
+            dropL = new float[n];
+            Random r = new Random(11);
+            float k = w / 360f;
+            for (int i = 0; i < n; i++) {
+                dropX[i] = r.nextFloat() * w;
+                dropY[i] = r.nextFloat();
+                dropV[i] = 0.55f + r.nextFloat() * 0.5f;
+                dropL[i] = (14f + r.nextFloat() * 18f) * k;
+            }
+        }
+        rain.setColor(kind == 5 ? 0x59E6F0FF : 0x4DE4EDF9);
+        rain.setStrokeWidth(Math.max(1f, w / 420f));
+        for (int i = 0; i < dropX.length; i++) {
+            float y = dropY[i] + t * dropV[i];
+            y = y - (float) Math.floor(y);
+            final float Y = y * h;
+            final float X = dropX[i];
+            c.drawLine(X, Y, X - dropL[i] * 0.18f, Y + dropL[i], rain);
+        }
+    }
+
+    /** Снег: медленные точки, которые покачиваются в стороны. */
+    private void drawSnow(Canvas c, float w, float h) {
+        if (flakeX == null) {
+            int n = 60;
+            flakeX = new float[n];
+            flakeY = new float[n];
+            flakeV = new float[n];
+            flakeR = new float[n];
+            Random r = new Random(23);
+            float k = w / 360f;
+            for (int i = 0; i < n; i++) {
+                flakeX[i] = r.nextFloat() * w;
+                flakeY[i] = r.nextFloat();
+                flakeV[i] = 0.025f + r.nextFloat() * 0.045f;
+                flakeR[i] = (1.2f + r.nextFloat() * 2.2f) * k;
+            }
+        }
+        flake.setColor(0xCCF2F7FF);
+        for (int i = 0; i < flakeX.length; i++) {
+            float y = flakeY[i] + t * flakeV[i];
+            y = y - (float) Math.floor(y);
+            final float sway = (float) Math.sin(t * 0.9f + i * 1.3f) * w * 0.02f;
+            c.drawCircle(flakeX[i] + sway, y * h, flakeR[i], flake);
+        }
+    }
+
+    /** Туман: две мягкие полосы, которые еле ползут. */
+    private void drawFog(Canvas c, float w, float h) {
+        fog.setShader(new LinearGradient(0, h * 0.45f, 0, h,
+                new int[]{0x00E8EFFA, 0x66E8EFFA, 0x33E8EFFA},
+                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, h * 0.45f, w, h, fog);
+        fog.setShader(null);
+        fog.setColor(0x1FFFFFFF);
+        for (int i = 0; i < 3; i++) {
+            float y = h * (0.58f + i * 0.12f) + (float) Math.sin(t * 0.25f + i) * h * 0.01f;
+            c.drawRect(0, y, w, y + h * 0.035f, fog);
+        }
     }
 
     /** Солнце днём, луна ночью — оба на одном месте, над городом. */

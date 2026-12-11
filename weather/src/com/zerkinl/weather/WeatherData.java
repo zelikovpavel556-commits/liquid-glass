@@ -20,6 +20,8 @@ final class WeatherData {
     String city = "";
     float temp, feels, wind, tMax, tMin;
     int humidity, code;
+    /** 0 ясно, 1 облака, 2 туман, 3 дождь, 4 снег, 5 гроза — для неба */
+    int kind;
     boolean day = true;
     String sunrise = "", sunset = "";
     long updated;
@@ -84,6 +86,7 @@ final class WeatherData {
             d.humidity = cur.optInt("relative_humidity_2m", 0);
             d.wind = (float) cur.optDouble("wind_speed_10m", 0);
             d.code = cur.optInt("weather_code", d.hourCount > 0 ? d.hourCode[0] : 0);
+            d.kind = kind(d.code);
             d.day = cur.optInt("is_day", 1) == 1;
         }
 
@@ -111,6 +114,30 @@ final class WeatherData {
             d.sunset = clock(dss != null && dss.length() > 0 ? dss.optString(0) : "");
         }
         return d;
+    }
+
+    /** Код WMO — в то, что рисует небо: дождь, снег, гроза, туман. */
+    static int kind(int code) {
+        if (code >= 95) return 5;
+        if (code >= 71 && code <= 77) return 4;
+        if (code == 85 || code == 86) return 4;
+        if (code >= 51 && code <= 67) return 3;
+        if (code >= 80 && code <= 82) return 3;
+        if (code == 45 || code == 48) return 2;
+        if (code >= 2) return 1;
+        return 0;
+    }
+
+    /**
+     * Светло ли в этот час. Восход и закат уже в виде "08:49", а метки часов —
+     * "15:00", поэтому хватает сравнения строк.
+     */
+    boolean hourDay(int i) {
+        if (i < 0 || i >= hourCount) return day;
+        if (sunrise.length() < 5 || sunset.length() < 5) return day;
+        String t = hourLabel[i];
+        if (t.length() < 5) return day;
+        return t.compareTo(sunrise) >= 0 && t.compareTo(sunset) < 0;
     }
 
     /** "2026-12-11T08:12" -> "08:12" */
