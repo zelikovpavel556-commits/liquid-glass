@@ -11,6 +11,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 
 /**
  * Отдаёт {@link GlassView} картинку того, что лежит за панелью.
@@ -102,6 +103,16 @@ public final class GlassBackdrop {
     private final int[] surfaceAt = new int[2];
     private final int[] panelAt = new int[2];
 
+    // панель, сдвинутая translationY, не меняет разметку — но под ней уже другая
+    // страница. Следим за её местом на экране и снимаем заново, как только оно
+    // сдвинулось: иначе во время перетаскивания стекло показывает то, что было
+    // над ним раньше, и «нижняя часть» будто отстаёт от панели
+    private ViewTreeObserver.OnPreDrawListener preDraw;
+    private int lastWinX, lastWinY;
+    private boolean haveWin;
+    private long lastMoveAt;
+    private float speedX, speedY;
+
     public GlassBackdrop(View panel, GlassView glass) {
         this.panel = panel;
         this.glass = glass;
@@ -126,6 +137,64 @@ public final class GlassBackdrop {
                 if (l != ol || t != ot || r != or || b != ob) refresh();
             }
         });
+        panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) { watch(); }
+            @Override public void onViewDetachedFromWindow(View v) { unwatch(); }
+        });
+        if (panel.isAttachedToWindow()) watch();
+    }
+
+    /** Следить за местом панели на экране, пока она в окне. */
+    private void watch() {
+        if (preDraw != null) return;
+        preDraw = new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                follow();
+                return true;
+            }
+        };
+        panel.getViewTreeObserver().addOnPreDrawListener(preDraw);
+    }
+
+    private void unwatch() {
+        if (preDraw == null) return;
+        ViewTreeObserver vto = panel.getViewTreeObserver();
+        if (vto.isAlive()) vto.removeOnPreDrawListener(preDraw);
+        preDraw = null;
+        haveWin = false;
+        speedX = speedY = 0f;
+        lastMoveAt = 0;
+    }
+
+    /**
+     * Панель поехала — снимок устарел. Заодно запоминаем скорость: по ней видно,
+     * сколько места вокруг панели надо захватить, чтобы снимок оставался годным,
+     * пока он летит.
+     */
+    private void follow() {
+        if (!GlassView.enabled) return;
+        final int[] at = panelAt;
+        panel.getLocationInWindow(at);
+        if (!haveWin) {
+            haveWin = true;
+            lastWinX = at[0];
+            lastWinY = at[1];
+            return;
+        }
+        final int dx = at[0] - lastWinX;
+        final int dy = at[1] - lastWinY;
+        if (dx == 0 && dy == 0) return;
+        lastWinX = at[0];
+        lastWinY = at[1];
+
+        final long now = SystemClock.uptimeMillis();
+        if (lastMoveAt > 0) {
+            final long dt = Math.max(1, now - lastMoveAt);
+            speedX = speedX * 0.55f + dx * 1000f / dt * 0.45f;
+            speedY = speedY * 0.55f + dy * 1000f / dt * 0.45f;
+        }
+        lastMoveAt = now;
+        refresh();
     }
 
     /** Запас вокруг панели: преломлению нужно, что тянуть за кромкой. */
@@ -278,7 +347,11 @@ public final class GlassBackdrop {
         if (sx < 0) sx = 0;
         if (sy < 0) sy = 0;
 
-        int pad = Math.round(padPx * rx);
+        // запас под скорость: за время снимка панель успевает уехать, и без
+        // этого края снимка не хватало бы ровно на столько же
+        float drift = Math.max(Math.abs(speedX), Math.abs(speedY)) * 0.055f;
+        drift = Math.min(padPx * 3f, drift);
+        int pad = Math.round((padPx + drift) * rx);
         final int l = Math.max(0, sx - pad);
         final int t = Math.max(0, sy - pad);
         final int r = Math.min(bw, sx + w + pad);
@@ -299,8 +372,10 @@ public final class GlassBackdrop {
         final int dw = Math.max(1, width / sc);
         final int dh = Math.max(1, height / sc);
 
-        final Rect from = this.from;
-        from.set(Math.round((sx - l) / (float) sc), Math.round((sy - t) / (float) sc),
+        // копия, а не общее поле: два снимка могут лететь одновременно, и общий
+        // прямоугольник второй затёр бы прямо под первым
+        final Rect from = new Rect(
+                Math.round((sx - l) / (float) sc), Math.round((sy - t) / (float) sc),
                 Math.round((sx - l + w) / (float) sc), Math.round((sy - t + h) / (float) sc));
         from.intersect(0, 0, dw, dh);
         if (from.isEmpty()) {
@@ -317,6 +392,13 @@ public final class GlassBackdrop {
             return;
         }
         final int slot = shotSlot(bitmap);
+
+        // всё, что нужно, чтобы пересчитать снимок, если панель уедет, пока он летит
+        final int shotX = sx, shotY = sy, shotW = dw, shotH = dh;
+        final int shotPW = w, shotPH = h;
+        final int cropL = l, cropT = t, cropR = r, cropB = b;
+        final int scale = sc;
+        final float sxRatio = rx;
 
         busy = true;
         busyAt = SystemClock.uptimeMillis();
@@ -352,18 +434,63 @@ public final class GlassBackdrop {
                                 }, 80);
                                 return;
                             }
-                            try {
-                                // пиксели уходят в текстуру на потоке стекла, и только
-                                // после этого битмап снова наш — копии тут нет
-                                glass.setBackdrop(bitmap, from, margin, release(slot));
-                            } catch (Throwable t3) {
-                                freeShot(slot);
-                                tint();
-                            }
+                            apply(slot, bitmap, from, margin, shotX, shotY, shotW, shotH,
+                                    cropL, cropT, cropR, cropB, scale, sxRatio,
+                                    shotPW, shotPH);
                         }
                     }, UI);
         } catch (Throwable te) {
             busy = false;
+            freeShot(slot);
+            tint();
+        }
+    }
+
+    /**
+     * Отдать снимок движку, поправив выборку, если панель уехала, пока он летел.
+     *
+     * <p>Сдвинутая панель не требует нового чтения: прежний кусок страницы уже
+     * содержит то, что теперь под ней. Пересчитываем только прямоугольник
+     * выборки и запас у кромки — и стекло во время перетаскивания показывает
+     * настоящее место, а не то, где панель была кадр назад.
+     */
+    private void apply(int slot, Bitmap bitmap, Rect from, float margin,
+                       int shotX, int shotY, int shotW, int shotH,
+                       int cropL, int cropT, int cropR, int cropB,
+                       int scale, float sxRatio, int w, int h) {
+        final int[] now = panelAt;
+        panel.getLocationInWindow(now);
+        final int mx = Math.round(now[0] * sxRatio) - shotX;
+        final int my = Math.round(now[1] * sxRatio) - shotY;
+
+        Rect use = from;
+        float useMargin = margin;
+        if (mx != 0 || my != 0) {
+            final int nx = shotX + mx, ny = shotY + my;
+            if (nx < cropL || ny < cropT || nx + w > cropR || ny + h > cropB) {
+                // за край снимка ушли: этот кадр не годится, берём новый
+                freeShot(slot);
+                refresh();
+                return;
+            }
+            use = new Rect(from);
+            use.offset(Math.round(mx / (float) scale), Math.round(my / (float) scale));
+            use.intersect(0, 0, shotW, shotH);
+            if (use.isEmpty()) {
+                freeShot(slot);
+                refresh();
+                return;
+            }
+            final int freeX = Math.min(nx - cropL, cropR - (nx + w));
+            final int freeY = Math.min(ny - cropT, cropB - (ny + h));
+            useMargin = Math.max(0, Math.min(freeX, freeY))
+                    / (sxRatio > 0 ? sxRatio : 1f);
+        }
+        try {
+            // пиксели уходят в текстуру на потоке стекла, и только после этого
+            // битмап снова наш — копии тут нет
+            glass.setBackdrop(bitmap, use, useMargin, release(slot));
+        } catch (Throwable t) {
             freeShot(slot);
             tint();
         }

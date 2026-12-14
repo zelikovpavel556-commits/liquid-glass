@@ -153,6 +153,10 @@ final class GlassShaders {
             "  vec2 ctr = uShape.xy + uShape.zw * 0.5;\n" +
             "  vec2 sc = clamp(uSquash, vec2(0.82, 0.82), vec2(1.22, 1.22));\n" +
             "  float d = sdBody(p, uShape, uRadius, sc);\n" +
+            // the silhouette that decides coverage never squashes: a panel is glued to
+            // its place in the layout, and a body that shrinks would leave the bottom
+            // of the panel bare for a moment — which reads as the glass vanishing
+            "  float dcov = sdBody(p, uShape, uRadius, vec2(1.0, 1.0));\n" +
             "  vec2 n = bodyNormal(p, uShape, uRadius, sc);\n" +
             "\n" +
             // how far inside the panel a pixel is, 0 at the edge, 1 past the lip
@@ -216,10 +220,10 @@ final class GlassShaders {
             // the shadow is a third distance call, and it is only ever visible where the
             // panel is not fully opaque: one branch there saves it across the whole
             // middle of the panel, which is most of its area
-            "  float inside = smoothstep(0.7, -0.7, d);\n" +
+            "  float inside = smoothstep(0.7, -0.7, dcov);\n" +
             "  float shadow = 0.0;\n" +
-            "  if (uShadow > 0.0 && d > -2.0) {\n" +
-            "    float sd = sdBody(p + vec2(0.0, 6.0), uShape, uRadius, sc);\n" +
+            "  if (uShadow > 0.0 && dcov > -2.0) {\n" +
+            "    float sd = sdBody(p + vec2(0.0, 6.0), uShape, uRadius, vec2(1.0, 1.0));\n" +
             "    shadow = exp(-max(sd, 0.0) / 16.0) * uShadow;\n" +
             "  }\n" +
             "\n" +

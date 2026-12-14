@@ -9,3 +9,5 @@ demo/*.apk
 demo/*.jks
 promo/
 *.idsig
+board/*.apk
+board/*.jks
